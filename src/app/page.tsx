@@ -63,10 +63,66 @@ export default function Home() {
   const [sortOrder, setSortOrder] = useState<"asc" | "desc">("desc");
   const [filterLabel, setFilterLabel] = useState<string>("");
   const [filterComplexity, setFilterComplexity] = useState<string>("");
+  const [filterCategory, setFilterCategory] = useState<string>("");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [useStreaming, setUseStreaming] = useState<boolean>(true);
   const [costMultiplier, setCostMultiplier] = useState<number>(1);
   const [showAnalytics, setShowAnalytics] = useState<boolean>(false);
+  const [recentRepos, setRecentRepos] = useState<string[]>([]);
+
+  // Load from localStorage on mount
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    
+    const savedRepos = localStorage.getItem("recentRepos");
+    const savedToken = localStorage.getItem("githubToken");
+    const savedPrefs = localStorage.getItem("preferences");
+    
+    if (savedRepos) {
+      try {
+        setRecentRepos(JSON.parse(savedRepos));
+      } catch (e) {
+        console.error("Failed to load recent repos:", e);
+      }
+    }
+    
+    if (savedToken) {
+      setGithubToken(savedToken);
+    }
+    
+    if (savedPrefs) {
+      try {
+        const prefs = JSON.parse(savedPrefs);
+        setCostMultiplier(prefs.costMultiplier || 1);
+        setUseStreaming(prefs.useStreaming !== undefined ? prefs.useStreaming : true);
+      } catch (e) {
+        console.error("Failed to load preferences:", e);
+      }
+    }
+  }, []);
+
+  // Save to localStorage when values change
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (recentRepos.length > 0) {
+      localStorage.setItem("recentRepos", JSON.stringify(recentRepos));
+    }
+  }, [recentRepos]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (githubToken) {
+      localStorage.setItem("githubToken", githubToken);
+    }
+  }, [githubToken]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    localStorage.setItem("preferences", JSON.stringify({
+      costMultiplier,
+      useStreaming,
+    }));
+  }, [costMultiplier, useStreaming]);
 
   const fetchRepoData = useCallback(async (url: string, token?: string) => {
     try {
@@ -310,7 +366,7 @@ export default function Home() {
     URL.revokeObjectURL(url);
   }, [estimations, owner, repo]);
 
-  // Prefetch data when URL is valid
+  // Prefetch data when URL is valid - start digest immediately
   useEffect(() => {
     const isValidUrl = (url: string) => {
       try {
@@ -333,12 +389,8 @@ export default function Home() {
           const ownerName = urlParts[0];
           const repoName = urlParts[1];
 
-          // Prefetch README and issues
-          const data = await fetchRepoData(repoUrl, githubToken);
-          setPrefetchedData(data);
-
-          // Start building digest in background
-          setDigestProgress("Starting digest...");
+          // Start building digest IMMEDIATELY in background (don't wait for README/issues)
+          setDigestProgress("Fetching repository tree...");
           buildDigest(ownerName, repoName, githubToken)
             .then((digest) => {
               setDigestData(digest);
@@ -349,6 +401,10 @@ export default function Home() {
               setDigestProgress("");
             });
 
+          // Prefetch README and issues
+          const data = await fetchRepoData(repoUrl, githubToken);
+          setPrefetchedData(data);
+
           setError("");
         } catch (err) {
           // Silent fail for prefetch
@@ -358,7 +414,7 @@ export default function Home() {
         } finally {
           setIsPrefetching(false);
         }
-      }, 500); // Debounce 500ms
+      }, 300); // Reduced debounce to 300ms
 
       return () => clearTimeout(timeoutId);
     } else {
@@ -380,6 +436,11 @@ export default function Home() {
     } catch (err) {
       setError("Invalid GitHub URL");
       return;
+    }
+
+    // Save to recent repos
+    if (repoUrl && !recentRepos.includes(repoUrl)) {
+      setRecentRepos([repoUrl, ...recentRepos].slice(0, 10)); // Keep last 10
     }
 
     // Use prefetched data if available
@@ -720,41 +781,63 @@ export default function Home() {
                     >
                       🤖 Ask LLM About Repo
                     </a>
-                    <button
-                      onClick={handleDownloadLLMDigest}
-                      disabled={isDownloading}
-                      className="flex-1 bg-white hover:bg-gray-200 text-black py-2 px-4 rounded-md transition-colors text-center text-sm font-medium disabled:bg-gray-600 disabled:cursor-not-allowed disabled:text-gray-400"
-                    >
-                      {isDownloading
-                        ? downloadProgress || "Downloading..."
-                        : digestData?.isReady
-                        ? "Download Full Codebase ✓"
-                        : digestProgress
-                        ? `Preparing... (${digestProgress})`
-                        : "Download Full Codebase"}
-                    </button>
+                    <div className="flex-1 relative group">
+                      <button
+                        onClick={handleDownloadLLMDigest}
+                        disabled={isDownloading}
+                        className="w-full bg-white hover:bg-gray-200 text-black py-2 px-4 rounded-md transition-colors text-center text-sm font-medium disabled:bg-gray-600 disabled:cursor-not-allowed disabled:text-gray-400"
+                      >
+                        {isDownloading
+                          ? downloadProgress || "Downloading..."
+                          : digestData?.isReady
+                          ? "Download LLM Context ✓"
+                          : digestProgress
+                          ? `Preparing... (${digestProgress})`
+                          : "Download LLM Context"}
+                      </button>
+                      <div className="absolute right-0 top-full mt-1 w-64 p-3 bg-[#2A2A2E] border border-[#3A3A3E] rounded-md shadow-lg opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all duration-200 z-50">
+                        <div className="text-xs text-gray-300">
+                          Download an LLM-friendly context file containing the repository structure, key files, and codebase overview for AI analysis.
+                        </div>
+                        <div className="absolute right-4 bottom-0 transform translate-y-full">
+                          <div className="w-0 h-0 border-l-4 border-r-4 border-t-4 border-transparent border-t-[#3A3A3E]"></div>
+                        </div>
+                      </div>
+                    </div>
                   </div>
 
                   {/* Estimation Buttons */}
                   <div className="flex flex-col sm:flex-row gap-2 mt-2">
-                    <button
-                      onClick={estimateIssues}
-                      disabled={isEstimating || issues.length === 0}
-                      className="flex-1 bg-white hover:bg-gray-200 text-black py-2 px-4 rounded-md transition-colors text-center text-sm font-medium disabled:bg-gray-600 disabled:cursor-not-allowed disabled:text-gray-400"
-                    >
-                      {isEstimating
-                        ? estimationProgress || "Estimating..."
-                        : estimations.length > 0
-                        ? "✓ Estimated"
-                        : "Estimate Issues with AI"}
-                    </button>
-                    {estimations.length > 0 && (
+                    {estimations.length === 0 ? (
                       <button
-                        onClick={downloadCSV}
-                        className="flex-1 bg-green-600 hover:bg-green-700 text-white py-2 px-4 rounded-md transition-colors text-center text-sm font-medium"
+                        onClick={estimateIssues}
+                        disabled={isEstimating || issues.length === 0}
+                        className="flex-1 bg-white hover:bg-gray-200 text-black py-2 px-4 rounded-md transition-colors text-center text-sm font-medium disabled:bg-gray-600 disabled:cursor-not-allowed disabled:text-gray-400"
                       >
-                        Download CSV
+                        {isEstimating
+                          ? estimationProgress || "Estimating..."
+                          : "Estimate Issues with AI"}
                       </button>
+                    ) : (
+                      <div className="flex-1 relative group">
+                        <button
+                          onClick={downloadCSV}
+                          className="w-full bg-gradient-to-r from-green-600 to-emerald-600 hover:from-green-700 hover:to-emerald-700 text-white py-2 px-4 rounded-md transition-all text-center text-sm font-medium flex items-center justify-center gap-2"
+                        >
+                          Download issue summary (.csv)
+                          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                          </svg>
+                        </button>
+                        <div className="absolute right-0 top-full mt-1 w-64 p-3 bg-[#2A2A2E] border border-[#3A3A3E] rounded-md shadow-lg opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all duration-200 z-50">
+                          <div className="text-xs text-gray-300">
+                            Download a CSV file containing all issue estimates, complexity ratings, categories, affected files, and technical context for analysis and budgeting.
+                          </div>
+                          <div className="absolute right-4 bottom-0 transform translate-y-full">
+                            <div className="w-0 h-0 border-l-4 border-r-4 border-t-4 border-transparent border-t-[#3A3A3E]"></div>
+                          </div>
+                        </div>
+                      </div>
                     )}
                   </div>
 
@@ -772,10 +855,10 @@ export default function Home() {
                       return acc;
                     }, {} as Record<string, number>);
                     const highPriority = estimations.filter(e => 
-                      e.complexity === "Complex" || e.complexity === "Epic"
+                      e.complexity === "3-7d" || e.complexity === "1-3w"
                     ).length;
                     const quickWins = estimations.filter(e => 
-                      e.complexity === "Simple" && e.estimated_cost <= 200
+                      e.complexity === "1-3h" && e.estimated_cost <= 200
                     ).length;
 
                     return (
@@ -791,19 +874,19 @@ export default function Home() {
                         <div className="grid grid-cols-2 gap-3 mb-4">
                           <div className="bg-[#1A1A1E] p-2 rounded border border-[#3A3A3E]">
                             <div className="text-xs text-gray-400">Total Cost</div>
-                            <div className="text-lg font-bold text-green-400">${totalCost.toLocaleString()}</div>
+                            <div className="text-lg font-bold bg-gradient-to-r from-green-400 to-emerald-400 bg-clip-text text-transparent">${totalCost.toLocaleString()}</div>
                           </div>
                           <div className="bg-[#1A1A1E] p-2 rounded border border-[#3A3A3E]">
                             <div className="text-xs text-gray-400">Avg Cost</div>
-                            <div className="text-lg font-bold text-blue-400">${avgCost}</div>
+                            <div className="text-lg font-bold bg-gradient-to-r from-blue-400 to-cyan-400 bg-clip-text text-transparent">${avgCost}</div>
                           </div>
                           <div className="bg-[#1A1A1E] p-2 rounded border border-[#3A3A3E]">
                             <div className="text-xs text-gray-400">High Priority</div>
-                            <div className="text-lg font-bold text-orange-400">{highPriority}</div>
+                            <div className="text-lg font-bold bg-gradient-to-r from-orange-400 to-red-400 bg-clip-text text-transparent">{highPriority}</div>
                           </div>
                           <div className="bg-[#1A1A1E] p-2 rounded border border-[#3A3A3E]">
                             <div className="text-xs text-gray-400">Quick Wins</div>
-                            <div className="text-lg font-bold text-purple-400">{quickWins}</div>
+                            <div className="text-lg font-bold bg-gradient-to-r from-purple-400 to-pink-400 bg-clip-text text-transparent">{quickWins}</div>
                           </div>
                         </div>
 
@@ -833,15 +916,21 @@ export default function Home() {
                           <div className="text-xs text-gray-400 mb-2">Top Categories</div>
                           <div className="flex flex-wrap gap-1.5">
                             {Object.entries(categoryCounts)
+                              .filter(([category]) => category !== "Configuration")
                               .sort(([,a], [,b]) => b - a)
                               .slice(0, 5)
                               .map(([category, count]) => (
-                                <span 
+                                <button
                                   key={category}
-                                  className="px-2 py-1 bg-[#1A1A1E] text-xs text-gray-300 rounded border border-[#3A3A3E]"
+                                  onClick={() => setFilterCategory(filterCategory === category ? "" : category)}
+                                  className={`px-2 py-1 text-xs rounded transition-all ${
+                                    filterCategory === category
+                                      ? "bg-gradient-to-r from-purple-600 to-blue-600 text-white ring-2 ring-purple-400"
+                                      : "bg-[#1A1A1E] text-gray-300 border border-[#3A3A3E] hover:bg-[#2A2A2E]"
+                                  }`}
                                 >
                                   {category} ({count})
-                                </span>
+                                </button>
                               ))}
                           </div>
                         </div>
@@ -895,11 +984,19 @@ export default function Home() {
                   {issues.length > 0 ? (() => {
                     // Filter and sort issues
                     let filteredIssues = issues.filter((issue) => {
+                      const estimation = estimations.find(e => e.issue_number === issue.number);
+                      
+                      // Category filter
+                      if (filterCategory) {
+                        const category = estimation?.category_tag.split(" - ")[0];
+                        if (category !== filterCategory) return false;
+                      }
+                      
+                      // Search filter
                       if (searchQuery) {
                         const query = searchQuery.toLowerCase();
                         const matchesTitle = issue.title.toLowerCase().includes(query);
                         const matchesNumber = issue.number.toString().includes(query);
-                        const estimation = estimations.find(e => e.issue_number === issue.number);
                         const matchesCost = estimation?.estimated_cost.toString().includes(query);
                         const matchesComplexity = estimation?.complexity.toLowerCase().includes(query);
                         const matchesCategory = estimation?.category_tag.toLowerCase().includes(query);
@@ -923,7 +1020,7 @@ export default function Home() {
                           comparison = estA.estimated_cost - estB.estimated_cost;
                           break;
                         case "complexity":
-                          const complexityOrder = { "Simple": 1, "Medium": 2, "Complex": 3, "Epic": 4 };
+                          const complexityOrder = { "1-3h": 1, "1-2d": 2, "3-7d": 3, "1-3w": 4 };
                           comparison = (complexityOrder[estA.complexity as keyof typeof complexityOrder] || 0) - 
                                       (complexityOrder[estB.complexity as keyof typeof complexityOrder] || 0);
                           break;
@@ -972,42 +1069,25 @@ export default function Home() {
                                 </div>
                                 {estimation && (
                                   <div className="flex flex-wrap gap-2 items-center text-xs sm:text-sm font-normal">
-                                    <span className="px-2 py-1 bg-blue-600 text-white rounded-md">
+                                    <span className="px-2 py-1 bg-gradient-to-r from-blue-500 to-cyan-500 text-white rounded-md">
                                       {estimation.complexity}
                                     </span>
-                                    <span className="px-2 py-1 bg-green-600 text-white rounded-md">
+                                    <span className="px-2 py-1 bg-gradient-to-r from-green-500 to-emerald-500 text-white rounded-md">
                                       ${estimation.estimated_cost}
                                     </span>
-                                    <div className="relative group inline-block">
-                                      <span className="px-2 py-1 bg-purple-600 text-white rounded-md inline-flex items-center gap-1">
-                                        {estimation.category_tag.split(" - ")[0]}
-                                        <svg className="w-3 h-3 opacity-70" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-                                        </svg>
-                                      </span>
-                                      <div className="absolute left-0 bottom-full mb-2 w-64 p-3 bg-[#2A2A2E] border border-[#3A3A3E] rounded-md shadow-lg opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all duration-200 z-50">
-                                        <div className="text-xs text-gray-300">
-                                          <div className="font-semibold text-white mb-2">{estimation.category_tag}</div>
-                                          <div className="text-gray-400 mb-3">Category Tags (Higher score = More difficult):</div>
-                                          <div className="space-y-1 text-xs">
-                                            <div>Expert-level - 100/100</div>
-                                            <div>Architecture - 90/100</div>
-                                            <div>Critical Fix - 80/100</div>
-                                            <div>Documentation - 70/100</div>
-                                            <div>Refactoring - 60/100</div>
-                                            <div>Backend - 50/100</div>
-                                            <div>Frontend - 40/100</div>
-                                            <div>Bug Fix - 30/100</div>
-                                            <div>Enhancement - 20/100</div>
-                                            <div>Configuration - 10/100</div>
-                                            <div>Documentation/Config - 0/100</div>
-                                          </div>
-                                        </div>
-                                        <div className="absolute left-4 bottom-0 transform translate-y-full">
-                                          <div className="w-0 h-0 border-l-4 border-r-4 border-t-4 border-transparent border-t-[#3A3A3E]"></div>
-                                        </div>
-                                      </div>
-                                    </div>
+                                    <button
+                                      onClick={() => {
+                                        const category = estimation.category_tag.split(" - ")[0];
+                                        setFilterCategory(filterCategory === category ? "" : category);
+                                      }}
+                                      className={`px-2 py-1 rounded-md transition-colors ${
+                                        filterCategory === estimation.category_tag.split(" - ")[0]
+                                          ? "bg-gradient-to-r from-purple-600 to-blue-600 text-white ring-2 ring-purple-400"
+                                          : "bg-gradient-to-r from-purple-600/80 to-blue-600/80 hover:from-purple-600 hover:to-blue-600 text-white"
+                                      }`}
+                                    >
+                                      {estimation.category_tag.split(" - ")[0]}
+                                    </button>
                                   </div>
                                 )}
                               </div>
@@ -1096,16 +1176,13 @@ export default function Home() {
 
                                     const context = [
                                       `Issue #${issue.number}: ${issue.title}`,
-                                      `\n\nDescription:\n${cleanBody}`,
-                                      estimation.key_context ? `\n\nTechnical Context:\n${estimation.key_context}` : "",
+                                      `\n\nProblem:\n${estimation.key_context || cleanBody.substring(0, 200)}`,
                                       estimation.affected_files && estimation.affected_files.length > 0
-                                        ? `\n\nAffected Files:\n${estimation.affected_files.map(f => `  • ${f}`).join("\n")}`
+                                        ? `\n\nAffected Files:\n${estimation.affected_files.map(f => `- ${f}`).join("\n")}`
                                         : "",
-                                      `\n\nEstimation Details:`,
-                                      `  Complexity: ${estimation.complexity}`,
-                                      `  Estimated Cost: $${estimation.estimated_cost}`,
-                                      `  Category: ${estimation.category_tag}`,
-                                      `\n\nGitHub URL: ${issue.html_url}`,
+                                      `\n\nComplexity: ${estimation.complexity}`,
+                                      `Estimated Cost: $${estimation.estimated_cost}`,
+                                      `\n\nGitHub: ${issue.html_url}`,
                                     ].join("");
                                     await navigator.clipboard.writeText(context);
                                     // Show feedback

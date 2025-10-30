@@ -87,11 +87,11 @@ Description: ${issueBody.substring(0, 1000)}
 Labels: ${labels || "None"}
 ${contextSnippet ? `Repository Context:\n${contextSnippet}` : ""}
 
-Complexity Assessment (choose one):
-- Simple: 1-3 hours, straightforward implementation ($50-200)
-- Medium: 1-2 days, moderate complexity ($200-500)
-- Complex: 3-7 days, significant technical challenges ($500-1500)
-- Epic: 1-3 weeks, major feature or architectural change ($1500+)
+Complexity Assessment (choose one based on estimated time):
+- "1-3h": 1-3 hours, straightforward implementation ($50-200)
+- "1-2d": 1-2 days, moderate complexity ($200-500)
+- "3-7d": 3-7 days, significant technical challenges ($500-1500)
+- "1-3w": 1-3 weeks, major feature or architectural change ($1500+)
 
 Category Tags (choose ONE that best describes the work type, use exact text):
 - Expert-level - 100/100 (requires deep technical expertise, complex algorithms/system design)
@@ -114,7 +114,7 @@ Analyze the issue body for:
 
 Respond with JSON only:
 {
-  "complexity": "Simple|Medium|Complex|Epic",
+  "complexity": "1-3h|1-2d|3-7d|1-3w",
   "estimated_cost": <number>,
   "category_tag": "<exact tag text from list>",
   "affected_files": ["file1.py", "file2.tsx"] or [],
@@ -167,7 +167,7 @@ Respond with JSON only:
       return {
         issue_number: issue.number,
         title: issue.title,
-        complexity: estimation.complexity || "Medium",
+        complexity: estimation.complexity || "1-2d",
         estimated_cost: estimation.estimated_cost || 250,
         category_tag: estimation.category_tag || "Enhancement - 20/100",
         labels: labels || "None",
@@ -187,7 +187,7 @@ Respond with JSON only:
         return {
           issue_number: issue.number,
           title: issue.title,
-          complexity: "Medium",
+          complexity: "1-2d",
           estimated_cost: 250,
           category_tag: "Enhancement - 20/100",
           labels: issue.labels.map((l) => l.name).join(", ") || "None",
