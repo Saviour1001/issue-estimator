@@ -1,0 +1,230 @@
+import { NextRequest, NextResponse } from "next/server";
+
+interface Issue {
+  number: number;
+  title: string;
+  body: string | null;
+  labels: Array<{ name: string }>;
+  html_url: string;
+}
+
+interface EstimationResult {
+  issue_number: number;
+  title: string;
+  complexity: string;
+  estimated_cost: number;
+  category_tag: string;
+  labels: string;
+  url: string;
+  affected_files?: string[];
+  key_context?: string;
+  status: "completed" | "failed";
+}
+
+export async function POST(request: NextRequest) {
+  try {
+    const { issues, readme, startIndex = 0, batchSize = 10 } = await request.json();
+
+    if (!Array.isArray(issues) || issues.length === 0) {
+      return NextResponse.json(
+        { error: "No issues provided" },
+        { status: 400 }
+      );
+    }
+
+    const apiKey = process.env.OPENROUTER_API_KEY;
+    if (!apiKey) {
+      return NextResponse.json(
+        { error: "OpenRouter API key not configured" },
+        { status: 500 }
+      );
+    }
+
+    // Process issues in batches for streaming
+    const batch = issues.slice(startIndex, startIndex + batchSize);
+    const results = await Promise.allSettled(
+      batch.map((issue: Issue, index: number) =>
+        estimateIssue(issue, readme, apiKey, startIndex + index)
+      )
+    );
+
+    const estimates: EstimationResult[] = results.map((result, index) => {
+      if (result.status === "fulfilled") {
+        return { ...result.value, status: "completed" as const };
+      } else {
+        const issue = batch[index];
+        return {
+          issue_number: issue.number,
+          title: issue.title,
+          complexity: "Medium",
+          estimated_cost: 250,
+          category_tag: "Enhancement - 20/100",
+          labels: issue.labels.map((l) => l.name).join(", ") || "None",
+          url: issue.html_url,
+          affected_files: [],
+          key_context: "",
+          status: "failed" as const,
+        };
+      }
+    });
+
+    return NextResponse.json({
+      estimates,
+      hasMore: startIndex + batchSize < issues.length,
+      nextIndex: startIndex + batchSize,
+      totalProcessed: startIndex + batchSize,
+      totalIssues: issues.length,
+    });
+  } catch (error) {
+    console.error("Estimation error:", error);
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : "Estimation failed" },
+      { status: 500 }
+    );
+  }
+}
+
+async function estimateIssue(
+  issue: Issue,
+  readme: string,
+  apiKey: string,
+  index: number
+): Promise<Omit<EstimationResult, "status">> {
+  // Use better models for technical analysis - balance speed and quality
+  const models = [
+    "anthropic/claude-3.5-sonnet", // Best for technical analysis
+    "google/gemini-2.0-flash-exp", // Fast and capable
+    "openai/gpt-4o-mini", // Good balance
+  ];
+  const selectedModel = models[index % models.length];
+
+  const maxRetries = 1;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const contextSnippet = readme ? readme.substring(0, 500) : "";
+      const issueBody = issue.body || "No description.";
+      const labels = issue.labels.map((l) => l.name).join(", ");
+
+      // Professional technical analysis prompt
+      const prompt = `Analyze this GitHub issue and provide a technical assessment.
+
+Issue #${issue.number}: ${issue.title}
+Description: ${issueBody.substring(0, 1000)}
+Labels: ${labels || "None"}
+${contextSnippet ? `Repository Context:\n${contextSnippet}` : ""}
+
+Complexity Assessment (choose one):
+- Simple: 1-3 hours, straightforward implementation ($50-200)
+- Medium: 1-2 days, moderate complexity ($200-500)
+- Complex: 3-7 days, significant technical challenges ($500-1500)
+- Epic: 1-3 weeks, major feature or architectural change ($1500+)
+
+Category Tags (choose ONE that best describes the work type, use exact text):
+- Expert-level - 100/100 (requires deep technical expertise, complex algorithms/system design)
+- Architecture - 90/100 (system architecture, design patterns, major refactoring)
+- Critical Fix - 80/100 (urgent production issue, security vulnerability)
+- Documentation - 70/100 (technical documentation, API docs, code comments)
+- Refactoring - 60/100 (code cleanup, improving structure without changing behavior)
+- Backend - 50/100 (server-side logic, API development, database work)
+- Frontend - 40/100 (UI components, user interface, client-side logic)
+- Bug Fix - 30/100 (debugging, fixing existing functionality)
+- Enhancement - 20/100 (small feature additions, improvements)
+- Configuration - 10/100 (settings, config files, simple changes)
+- Documentation/Config - 0/100 (documentation updates, config changes)
+
+Analyze the issue body for:
+1. File paths mentioned (e.g., "src/utils/helper.py", "components/Button.tsx")
+2. Code sections referenced (e.g., "line 42", "function X", "class Y")
+3. Dependencies or modules involved
+4. Technical requirements and constraints
+
+Respond with JSON only:
+{
+  "complexity": "Simple|Medium|Complex|Epic",
+  "estimated_cost": <number>,
+  "category_tag": "<exact tag text from list>",
+  "affected_files": ["file1.py", "file2.tsx"] or [],
+  "key_context": "<brief technical summary of what needs to be done, max 50 words>"
+}`;
+
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 20000);
+
+      const response = await fetch(
+        "https://openrouter.ai/api/v1/chat/completions",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://github.com/issue-estimator",
+            "X-Title": "Issue Estimator",
+          },
+          body: JSON.stringify({
+            model: selectedModel,
+            messages: [{ role: "user", content: prompt }],
+            temperature: 0.2,
+            max_tokens: 300,
+          }),
+          signal: controller.signal,
+        }
+      );
+
+      clearTimeout(timeout);
+
+      if (!response.ok) {
+        throw new Error(`API error: ${response.statusText}`);
+      }
+
+      const data = await response.json();
+      const content = data.choices[0]?.message?.content;
+
+      if (!content) {
+        throw new Error("No response");
+      }
+
+      const jsonMatch = content.match(/\{[\s\S]*\}/);
+      if (!jsonMatch) {
+        throw new Error("Invalid JSON");
+      }
+
+      const estimation = JSON.parse(jsonMatch[0]);
+
+      return {
+        issue_number: issue.number,
+        title: issue.title,
+        complexity: estimation.complexity || "Medium",
+        estimated_cost: estimation.estimated_cost || 250,
+        category_tag: estimation.category_tag || "Enhancement - 20/100",
+        labels: labels || "None",
+        url: issue.html_url,
+        affected_files: estimation.affected_files || [],
+        key_context: estimation.key_context || "",
+      };
+    } catch (error) {
+      console.error(
+        `Issue #${issue.number} attempt ${attempt + 1}:`,
+        (error as Error).message
+      );
+
+      if (attempt >= maxRetries) {
+        throw error;
+      }
+    }
+  }
+
+  // Fallback
+  return {
+    issue_number: issue.number,
+    title: issue.title,
+    complexity: "Medium",
+    estimated_cost: 250,
+    category_tag: "Enhancement - 20/100",
+    labels: issue.labels.map((l) => l.name).join(", ") || "None",
+    url: issue.html_url,
+    affected_files: [],
+    key_context: "",
+  };
+}
+

@@ -2,7 +2,6 @@
 
 import React, { useState, useEffect, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { Octokit } from "@octokit/rest";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
@@ -15,11 +14,23 @@ interface GitHubIssue {
   body: string | null;
   labels: Array<{ name: string }>;
   pull_request?: unknown;
+  html_url: string;
+}
+
+interface IssueEstimation {
+  issue_number: number;
+  title: string;
+  complexity: string;
+  estimated_cost: number;
+  category_tag: string;
+  labels: string;
+  url: string;
+  affected_files?: string[];
+  key_context?: string;
 }
 
 export default function Home() {
   const [repoUrl, setRepoUrl] = useState("");
-  const [includeContext, setIncludeContext] = useState(false);
   const [isPrivate, setIsPrivate] = useState(false);
   const [githubToken, setGithubToken] = useState("");
   const [isSubmitted, setIsSubmitted] = useState(false);
@@ -42,157 +53,75 @@ export default function Home() {
     isReady: boolean;
   } | null>(null);
   const [digestProgress, setDigestProgress] = useState("");
-
-  const fetchRepoData = useCallback(
-    async (url: string, token?: string) => {
-      try {
-        const urlParts = new URL(url).pathname.split("/").filter(Boolean);
-        const owner = urlParts[0];
-        const repo = urlParts[1];
-
-        if (!owner || !repo) {
-          throw new Error("Invalid GitHub URL format");
-        }
-
-        const octokit = new Octokit({
-          auth: token || undefined,
-        });
-
-        // Fetch README
-        const { data: readmeData } = await octokit.rest.repos.getReadme({
-          owner,
-          repo,
-        });
-        const readmeContent = atob(readmeData.content);
-
-        // Fetch open issues
-        const { data: issuesData } = await octokit.rest.issues.listForRepo({
-          owner,
-          repo,
-          state: "open",
-          sort: "created",
-          direction: "desc",
-          per_page: 100,
-        });
-        const filteredIssues = issuesData.filter(
-          (issue) => !issue.pull_request
-        ) as GitHubIssue[];
-
-        return { readme: readmeContent, issues: filteredIssues };
-      } catch (err) {
-        throw err;
-      }
-    },
-    [isPrivate]
+  const [estimations, setEstimations] = useState<IssueEstimation[]>([]);
+  const [isEstimating, setIsEstimating] = useState(false);
+  const [estimationProgress, setEstimationProgress] = useState("");
+  const [issueSummaries, setIssueSummaries] = useState<Record<number, string>>(
+    {}
   );
+  const [sortBy, setSortBy] = useState<"cost" | "complexity" | "title" | "number">("number");
+  const [sortOrder, setSortOrder] = useState<"asc" | "desc">("desc");
+  const [filterLabel, setFilterLabel] = useState<string>("");
+  const [filterComplexity, setFilterComplexity] = useState<string>("");
+  const [searchQuery, setSearchQuery] = useState<string>("");
+  const [useStreaming, setUseStreaming] = useState<boolean>(true);
+  const [costMultiplier, setCostMultiplier] = useState<number>(1);
+  const [showAnalytics, setShowAnalytics] = useState<boolean>(false);
+
+  const fetchRepoData = useCallback(async (url: string, token?: string) => {
+    try {
+      // Use server-side API route for secure token handling
+      const response = await fetch("/api/github", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          repoUrl: url,
+          userToken: token || undefined,
+        }),
+      });
+
+      if (!response.ok) {
+        const errorData = await response.json();
+        throw new Error(errorData.error || "Failed to fetch repository data");
+      }
+
+      const data = await response.json();
+      return {
+        readme: data.readme,
+        issues: data.issues,
+      };
+    } catch (err) {
+      throw err;
+    }
+  }, []);
 
   const buildDigest = useCallback(
     async (owner: string, repo: string, token?: string) => {
       try {
-        const octokit = new Octokit({
-          auth: token || undefined,
+        // Use server-side API route for secure token handling
+        const response = await fetch("/api/digest", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            owner,
+            repo,
+            userToken: token || undefined,
+          }),
         });
 
-        // Get repository data
-        const { data: repoData } = await octokit.rest.repos.get({
-          owner,
-          repo,
-        });
-
-        // Get full tree
-        const { data: treeData } = await octokit.rest.git.getTree({
-          owner,
-          repo,
-          tree_sha: repoData.default_branch,
-          recursive: "1",
-        });
-
-        // Build directory structure
-        let digest = "Directory structure:\n";
-        digest += `└── ${repo}/\n`;
-
-        const sortedFiles = treeData.tree
-          .filter((item) => item.type === "blob" && item.path)
-          .sort((a, b) => (a.path! < b.path! ? -1 : 1));
-
-        // Build tree visualization with proper indentation
-        const tree = new Map<string, any[]>();
-        sortedFiles.forEach((item) => {
-          const parts = item.path!.split("/");
-          const parent = parts.slice(0, -1).join("/");
-          if (!tree.has(parent)) tree.set(parent, []);
-          tree.get(parent)!.push({
-            name: parts[parts.length - 1],
-            path: item.path,
-            ...item,
-          });
-        });
-
-        // Recursively build tree
-        const buildTree = (prefix: string, depth: number) => {
-          const children = tree.get(prefix) || [];
-          children.forEach((child) => {
-            const indent = "    ".repeat(depth);
-            if (child.type === "blob") {
-              digest += `${indent}├── ${child.name}\n`;
-            } else {
-              digest += `${indent}├── ${child.name}/\n`;
-              buildTree(child.path, depth + 1);
-            }
-          });
-        };
-
-        buildTree("", 1);
-        digest += "\n\n";
-
-        // Fetch file contents
-        const totalFiles = sortedFiles.length;
-        let processedFiles = 0;
-
-        for (const item of sortedFiles) {
-          processedFiles++;
-
-          if (processedFiles % 10 === 0) {
-            setDigestProgress(
-              `Processing ${processedFiles}/${totalFiles} files...`
-            );
-          }
-
-          // Skip binary files and very large files
-          if (item.size && item.size > 1000000) {
-            digest += `================================================\n`;
-            digest += `FILE: ${item.path}\n`;
-            digest += `================================================\n`;
-            digest += `[File too large: ${Math.round(
-              item.size / 1024
-            )}KB]\n\n\n\n`;
-            continue;
-          }
-
-          try {
-            const { data: fileData } = await octokit.rest.repos.getContent({
-              owner,
-              repo,
-              path: item.path!,
-            });
-
-            if ("content" in fileData && fileData.content) {
-              const content = atob(fileData.content);
-              digest += `================================================\n`;
-              digest += `FILE: ${item.path}\n`;
-              digest += `================================================\n`;
-              digest += `${content}\n\n\n\n`;
-            }
-          } catch (err) {
-            console.error(`Failed to fetch ${item.path}:`, err);
-            // Continue on error
-          }
+        if (!response.ok) {
+          const errorData = await response.json();
+          throw new Error(errorData.error || "Failed to create digest");
         }
 
-        const shortSha = repoData.default_branch.substring(0, 8);
+        const data = await response.json();
         return {
-          content: digest,
-          filename: `${owner}-${repo}-${shortSha}.txt`,
+          content: data.content,
+          filename: data.filename,
           isReady: true,
         };
       } catch (err) {
@@ -202,6 +131,184 @@ export default function Home() {
     },
     []
   );
+
+  const estimateIssues = useCallback(async () => {
+    try {
+      setIsEstimating(true);
+      setEstimationProgress(`Analyzing ${issues.length} issues...`);
+
+      if (useStreaming) {
+        // Streaming mode: process in batches
+        const batchSize = 10;
+        let startIndex = 0;
+        const allEstimates: IssueEstimation[] = [];
+
+        while (startIndex < issues.length) {
+          const response = await fetch("/api/estimate-stream", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              issues: issues.map((issue) => ({
+                number: issue.number,
+                title: issue.title,
+                body: issue.body,
+                labels: issue.labels,
+                html_url: issue.html_url,
+              })),
+              readme: "",
+              startIndex,
+              batchSize,
+            }),
+          });
+
+          if (!response.ok) {
+            throw new Error(`Estimation failed: ${response.statusText}`);
+          }
+
+          const data = await response.json();
+          allEstimates.push(...data.estimates.map((est: any) => ({
+            ...est,
+            estimated_cost: Math.round(est.estimated_cost * costMultiplier),
+          })));
+
+          setEstimations([...allEstimates]);
+          setEstimationProgress(
+            `Processed ${Math.min(startIndex + batchSize, issues.length)}/${issues.length} issues...`
+          );
+
+          if (!data.hasMore) break;
+          startIndex = data.nextIndex;
+        }
+      } else {
+        // Non-streaming mode: all at once
+        const response = await fetch("/api/estimate", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            issues: issues.map((issue) => ({
+              number: issue.number,
+              title: issue.title,
+              body: issue.body,
+              labels: issue.labels,
+              html_url: issue.html_url,
+            })),
+            readme: "",
+          }),
+        });
+
+        if (!response.ok) {
+          throw new Error(`Estimation failed: ${response.statusText}`);
+        }
+
+        const data = await response.json();
+        setEstimations(
+          data.estimates.map((est: any) => ({
+            ...est,
+            estimated_cost: Math.round(est.estimated_cost * costMultiplier),
+          }))
+        );
+      }
+
+      setEstimationProgress("");
+    } catch (err) {
+      console.error("Estimation error:", err);
+      setError(
+        "Failed to estimate issues. " +
+          (err instanceof Error ? err.message : "")
+      );
+    } finally {
+      setIsEstimating(false);
+      setEstimationProgress("");
+    }
+  }, [issues, readme, useStreaming, costMultiplier]);
+
+  const fetchIssueSummary = useCallback(
+    async (issue: GitHubIssue) => {
+      // Return early if already fetched
+      if (issueSummaries[issue.number]) {
+        return issueSummaries[issue.number];
+      }
+
+      try {
+        const response = await fetch("/api/summary", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ issue }),
+        });
+
+        if (!response.ok) {
+          throw new Error("Failed to generate summary");
+        }
+
+        const data = await response.json();
+        setIssueSummaries((prev) => ({
+          ...prev,
+          [issue.number]: data.summary,
+        }));
+        return data.summary;
+      } catch (err) {
+        console.error("Summary error:", err);
+        const fallback =
+          "• Unable to generate summary\n• Please check the issue details\n• Try again later";
+        setIssueSummaries((prev) => ({
+          ...prev,
+          [issue.number]: fallback,
+        }));
+        return fallback;
+      }
+    },
+    [issueSummaries]
+  );
+
+  const downloadCSV = useCallback(() => {
+    if (estimations.length === 0) return;
+
+    // Create CSV content
+    const headers = [
+      "issue_number",
+      "title",
+      "complexity",
+      "estimated_cost",
+      "category_tag",
+      "affected_files",
+      "key_context",
+      "labels",
+      "url",
+    ];
+    const rows = estimations.map((est) => [
+      est.issue_number,
+      `"${est.title.replace(/"/g, '""')}"`, // Escape quotes
+      est.complexity,
+      est.estimated_cost,
+      `"${est.category_tag}"`,
+      `"${(est.affected_files || []).join(", ")}"`,
+      `"${(est.key_context || "").replace(/"/g, '""')}"`,
+      `"${est.labels}"`,
+      est.url,
+    ]);
+
+    const csvContent = [
+      headers.join(","),
+      ...rows.map((row) => row.join(",")),
+    ].join("\n");
+
+    // Download
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${owner}-${repo}-estimations.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }, [estimations, owner, repo]);
 
   // Prefetch data when URL is valid
   useEffect(() => {
@@ -299,8 +406,41 @@ export default function Home() {
     }
   };
 
+  // Auto-trigger estimation and summary generation when issues are loaded
+  useEffect(() => {
+    if (
+      isSubmitted &&
+      issues.length > 0 &&
+      estimations.length === 0 &&
+      !isEstimating
+    ) {
+      // Small delay to ensure UI has updated
+      const timer = setTimeout(() => {
+        estimateIssues();
+      }, 500);
+      return () => clearTimeout(timer);
+    }
+  }, [isSubmitted, issues, estimations.length, isEstimating, estimateIssues]);
+
+  // Pre-generate summaries for all issues once estimations are complete
+  useEffect(() => {
+    if (
+      isSubmitted &&
+      issues.length > 0 &&
+      estimations.length > 0 &&
+      Object.keys(issueSummaries).length < issues.length
+    ) {
+      // Generate summaries for all issues in parallel
+      issues.forEach((issue) => {
+        if (!issueSummaries[issue.number]) {
+          fetchIssueSummary(issue);
+        }
+      });
+    }
+  }, [isSubmitted, issues, estimations.length, issueSummaries, fetchIssueSummary]);
+
   const handleGoBack = () => {
-    setIsSubmitted(false);
+      setIsSubmitted(false);
     setReadme("");
     setIssues([]);
     setOwner("");
@@ -309,6 +449,9 @@ export default function Home() {
     setDownloadProgress("");
     setDigestData(null);
     setDigestProgress("");
+    setEstimations([]);
+    setEstimationProgress("");
+    setIssueSummaries({});
   };
 
   const handleDownloadLLMDigest = async () => {
@@ -405,13 +548,13 @@ export default function Home() {
               className="bg-[#1A1A1E] rounded-lg border border-[#2A2A2E] p-4 sm:p-6 w-full max-w-2xl"
             >
               <div className="relative">
-                <input
-                  type="text"
-                  placeholder="https://github.com/org/project"
-                  value={repoUrl}
-                  onChange={(e) => setRepoUrl(e.target.value)}
+              <input
+                type="text"
+                placeholder="https://github.com/org/project"
+                value={repoUrl}
+                onChange={(e) => setRepoUrl(e.target.value)}
                   className="w-full p-3 border border-[#2A2A2E] rounded-md mb-4 focus:outline-none focus:ring-2 focus:ring-white bg-[#131316] text-white placeholder:text-gray-500"
-                  required
+                required
                 />
                 {isPrefetching && (
                   <div className="absolute right-3 top-3">
@@ -420,54 +563,83 @@ export default function Home() {
                 )}
               </div>
 
-              <div className="flex items-start mb-4">
-                <input
-                  type="checkbox"
-                  id="include-context"
-                  checked={includeContext}
-                  onChange={(e) => setIncludeContext(e.target.checked)}
-                  className="mr-2 mt-1 accent-white"
-                />
-                <label
-                  htmlFor="include-context"
-                  className="text-gray-300 text-sm sm:text-base"
-                >
-                  Include codebase context for better estimates (scans key
-                  files)
-                </label>
-              </div>
-
               <div className="flex flex-col sm:flex-row sm:items-center mb-4 gap-2">
                 <div className="flex items-center">
                   <label
                     htmlFor="private-repo"
                     className="text-gray-300 mr-2 text-sm sm:text-base"
                   >
-                    Private Repository
-                  </label>
-                  <input
-                    type="checkbox"
-                    id="private-repo"
-                    checked={isPrivate}
-                    onChange={(e) => setIsPrivate(e.target.checked)}
+                  Private Repository
+                </label>
+                <input
+                  type="checkbox"
+                  id="private-repo"
+                  checked={isPrivate}
+                  onChange={(e) => setIsPrivate(e.target.checked)}
                     className="toggle-checkbox accent-white"
-                  />
+                />
                 </div>
-                <span className="text-xs sm:text-sm text-gray-500">
-                  (Requires GitHub token)
-                </span>
+                <div className="relative group">
+                  <span className="text-xs sm:text-sm text-gray-500 cursor-help">
+                    (Requires GitHub token)
+                  </span>
+                  <div className="absolute left-0 bottom-full mb-2 w-64 p-3 bg-[#2A2A2E] border border-[#3A3A3E] rounded-md shadow-lg opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all duration-200 z-50">
+                    <div className="flex items-start gap-2">
+                      <svg className="w-5 h-5 text-blue-400 flex-shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                      </svg>
+                      <div className="text-xs text-gray-300">
+                        <div className="font-semibold text-white mb-1">For Private Repositories:</div>
+                        <div className="mb-2">Create a Personal Access Token with <code className="px-1 py-0.5 bg-[#1A1A1E] rounded text-blue-400">repo</code> scope (read access) to analyze private repositories.</div>
+                        <a
+                          href="https://github.com/settings/tokens"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-blue-400 hover:text-blue-300 underline"
+                        >
+                          Get token here →
+                        </a>
+                      </div>
+                    </div>
+                    <div className="absolute left-4 bottom-0 transform translate-y-full">
+                      <div className="w-0 h-0 border-l-4 border-r-4 border-t-4 border-transparent border-t-[#3A3A3E]"></div>
+                    </div>
+                  </div>
+                </div>
               </div>
 
               {isPrivate && (
-                <input
-                  type="password"
-                  placeholder="GitHub Personal Access Token"
-                  value={githubToken}
-                  onChange={(e) => setGithubToken(e.target.value)}
-                  className="w-full p-3 border border-[#2A2A2E] rounded-md mb-4 focus:outline-none focus:ring-2 focus:ring-white bg-[#131316] text-white placeholder:text-gray-500"
-                  required
-                />
+                <>
+                  <input
+                    type="password"
+                    placeholder="GitHub Personal Access Token"
+                    value={githubToken}
+                    onChange={(e) => setGithubToken(e.target.value)}
+                    className="w-full p-3 border border-[#2A2A2E] rounded-md mb-2 focus:outline-none focus:ring-2 focus:ring-white bg-[#131316] text-white placeholder:text-gray-500"
+                    required
+                  />
+                  <div className="mb-4 p-3 bg-[#2A2A2E] border border-[#3A3A3E] rounded-md">
+                    <div className="flex items-start gap-2">
+                      <svg className="w-5 h-5 text-blue-400 flex-shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                      </svg>
+                      <div className="text-xs text-gray-300">
+                        <div className="font-semibold text-white mb-1">For Private Repositories:</div>
+                        <div className="mb-2">Create a Personal Access Token with <code className="px-1 py-0.5 bg-[#1A1A1E] rounded text-blue-400">repo</code> scope (read access) to analyze private repositories.</div>
+                        <a
+                          href="https://github.com/settings/tokens"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-blue-400 hover:text-blue-300 underline"
+                        >
+                          Get token here →
+                        </a>
+                      </div>
+                    </div>
+                  </div>
+                </>
               )}
+              
 
               <button
                 type="submit"
@@ -520,10 +692,10 @@ export default function Home() {
             <div className="w-full flex flex-col lg:flex-row gap-4">
               <div className="w-full lg:w-1/2 flex flex-col gap-4">
                 {/* Repository Header */}
-                <motion.div
-                  initial={{ x: "50%", y: "50vh" }}
-                  animate={{ x: 0, y: 0 }}
-                  transition={{ duration: 0.5, ease: "easeOut" }}
+              <motion.div
+                initial={{ x: "50%", y: "50vh" }}
+                animate={{ x: 0, y: 0 }}
+                transition={{ duration: 0.5, ease: "easeOut" }}
                   className="bg-[#1A1A1E] rounded-lg border border-[#2A2A2E] p-3 sm:p-4"
                 >
                   <h2 className="text-base sm:text-lg font-semibold text-gray-400 mb-2">
@@ -546,7 +718,7 @@ export default function Home() {
                       rel="noopener noreferrer"
                       className="flex-1 bg-[#2A2A2E] hover:bg-[#3A3A3E] text-white py-2 px-4 rounded-md transition-colors text-center border border-[#3A3A3E] text-sm font-medium"
                     >
-                      View on DeepWiki
+                      🤖 Ask LLM About Repo
                     </a>
                     <button
                       onClick={handleDownloadLLMDigest}
@@ -563,98 +735,403 @@ export default function Home() {
                     </button>
                   </div>
 
-                  {!githubToken && (
-                    <div className="mt-3 text-xs text-gray-500 bg-[#2A2A2E] border border-[#3A3A3E] p-2 rounded">
-                      💡 Add a GitHub token on home page to avoid rate limits.
-                      <a
-                        href="https://github.com/settings/tokens/new"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-blue-400 hover:text-blue-300 underline ml-1"
+                  {/* Estimation Buttons */}
+                  <div className="flex flex-col sm:flex-row gap-2 mt-2">
+                    <button
+                      onClick={estimateIssues}
+                      disabled={isEstimating || issues.length === 0}
+                      className="flex-1 bg-white hover:bg-gray-200 text-black py-2 px-4 rounded-md transition-colors text-center text-sm font-medium disabled:bg-gray-600 disabled:cursor-not-allowed disabled:text-gray-400"
+                    >
+                      {isEstimating
+                        ? estimationProgress || "Estimating..."
+                        : estimations.length > 0
+                        ? "✓ Estimated"
+                        : "Estimate Issues with AI"}
+                    </button>
+                    {estimations.length > 0 && (
+                      <button
+                        onClick={downloadCSV}
+                        className="flex-1 bg-green-600 hover:bg-green-700 text-white py-2 px-4 rounded-md transition-colors text-center text-sm font-medium"
                       >
-                        Get token here
-                      </a>
-                    </div>
-                  )}
-                </motion.div>
-                <motion.div
-                  initial={{ opacity: 0, y: 50 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ delay: 0.3, duration: 0.5 }}
-                  className="bg-[#1A1A1E] rounded-lg border border-[#2A2A2E] p-3 sm:p-4 overflow-auto max-h-[50vh] lg:max-h-[70vh]"
-                >
-                  <h3 className="text-base sm:text-lg font-semibold mb-2 text-white">
-                    README
-                  </h3>
-                  <div className="prose prose-invert max-w-none">
-                    {readme ? (
-                      <ReactMarkdown
-                        remarkPlugins={[remarkGfm]}
-                        rehypePlugins={[rehypeRaw, rehypeSanitize]}
-                      >
-                        {readme}
-                      </ReactMarkdown>
-                    ) : (
-                      <p className="text-gray-500 italic">No README found</p>
+                        Download CSV
+                      </button>
                     )}
                   </div>
-                </motion.div>
-              </div>
 
-              <div className="w-full lg:w-1/2">
-                <h2 className="text-base sm:text-xl font-bold mb-4 text-white">
-                  Issues ({issues.length})
-                </h2>
-                <motion.div
-                  initial={{ opacity: 0, x: 50 }}
-                  animate={{ opacity: 1, x: 0 }}
-                  transition={{ delay: 0.4, duration: 0.5 }}
-                  className="flex flex-col overflow-y-auto gap-3 sm:gap-4 pb-4 max-h-[70vh]"
-                  style={{ scrollbarWidth: "thin" }}
-                >
-                  {issues.length > 0 ? (
-                    issues.map((issue) => (
-                      <div key={issue.id} className="w-full">
-                        <details className="bg-[#1A1A1E] rounded-lg border border-[#2A2A2E] p-3 sm:p-4 cursor-pointer">
-                          <summary className="font-semibold text-sm sm:text-lg text-white list-none">
-                            <span className="hover:text-gray-300">
-                              {issue.title}{" "}
-                              <span className="text-gray-500">
-                                (#{issue.number})
-                              </span>
-                            </span>
-                          </summary>
-                          {issue.body && (
-                            <div className="mt-2 prose prose-invert max-w-none text-sm sm:text-base">
-                              <ReactMarkdown
-                                remarkPlugins={[remarkGfm]}
-                                rehypePlugins={[rehypeRaw, rehypeSanitize]}
-                              >
-                                {issue.body}
-                              </ReactMarkdown>
-                            </div>
-                          )}
-                          {issue.labels.length > 0 && (
-                            <div className="mt-2 flex gap-2 flex-wrap">
-                              {issue.labels.map((label, idx) => (
-                                <span
-                                  key={idx}
-                                  className="px-2 py-1 bg-[#2A2A2E] text-gray-300 rounded-md text-xs sm:text-sm font-medium border border-[#3A3A3E]"
+                  {/* Analytics Dashboard */}
+                  {estimations.length > 0 && (() => {
+                    const totalCost = estimations.reduce((sum, e) => sum + e.estimated_cost, 0);
+                    const avgCost = Math.round(totalCost / estimations.length);
+                    const complexityCounts = estimations.reduce((acc, e) => {
+                      acc[e.complexity] = (acc[e.complexity] || 0) + 1;
+                      return acc;
+                    }, {} as Record<string, number>);
+                    const categoryCounts = estimations.reduce((acc, e) => {
+                      const category = e.category_tag.split(" - ")[0];
+                      acc[category] = (acc[category] || 0) + 1;
+                      return acc;
+                    }, {} as Record<string, number>);
+                    const highPriority = estimations.filter(e => 
+                      e.complexity === "Complex" || e.complexity === "Epic"
+                    ).length;
+                    const quickWins = estimations.filter(e => 
+                      e.complexity === "Simple" && e.estimated_cost <= 200
+                    ).length;
+
+                    return (
+                      <div className="mt-4 p-4 bg-[#2A2A2E] rounded-lg border border-[#3A3A3E]">
+                        <h4 className="text-sm font-semibold text-white mb-3 flex items-center gap-2">
+                          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
+                          </svg>
+                          Repository Analytics
+                        </h4>
+                        
+                        {/* Key Metrics */}
+                        <div className="grid grid-cols-2 gap-3 mb-4">
+                          <div className="bg-[#1A1A1E] p-2 rounded border border-[#3A3A3E]">
+                            <div className="text-xs text-gray-400">Total Cost</div>
+                            <div className="text-lg font-bold text-green-400">${totalCost.toLocaleString()}</div>
+                          </div>
+                          <div className="bg-[#1A1A1E] p-2 rounded border border-[#3A3A3E]">
+                            <div className="text-xs text-gray-400">Avg Cost</div>
+                            <div className="text-lg font-bold text-blue-400">${avgCost}</div>
+                          </div>
+                          <div className="bg-[#1A1A1E] p-2 rounded border border-[#3A3A3E]">
+                            <div className="text-xs text-gray-400">High Priority</div>
+                            <div className="text-lg font-bold text-orange-400">{highPriority}</div>
+                          </div>
+                          <div className="bg-[#1A1A1E] p-2 rounded border border-[#3A3A3E]">
+                            <div className="text-xs text-gray-400">Quick Wins</div>
+                            <div className="text-lg font-bold text-purple-400">{quickWins}</div>
+                          </div>
+                        </div>
+
+                        {/* Complexity Breakdown */}
+                        <div className="mb-3">
+                          <div className="text-xs text-gray-400 mb-2">Complexity Distribution</div>
+                          <div className="space-y-1.5">
+                            {Object.entries(complexityCounts).map(([complexity, count]) => (
+                              <div key={complexity} className="flex items-center justify-between text-xs">
+                                <span className="text-gray-300">{complexity}</span>
+                                <div className="flex items-center gap-2">
+                                  <div className="w-20 h-2 bg-[#1A1A1E] rounded-full overflow-hidden">
+                                    <div 
+                                      className="h-full bg-blue-500 rounded-full"
+                                      style={{ width: `${(count / estimations.length) * 100}%` }}
+                                    />
+                                  </div>
+                                  <span className="text-gray-400 w-6 text-right">{count}</span>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+
+                        {/* Top Categories */}
+                        <div>
+                          <div className="text-xs text-gray-400 mb-2">Top Categories</div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {Object.entries(categoryCounts)
+                              .sort(([,a], [,b]) => b - a)
+                              .slice(0, 5)
+                              .map(([category, count]) => (
+                                <span 
+                                  key={category}
+                                  className="px-2 py-1 bg-[#1A1A1E] text-xs text-gray-300 rounded border border-[#3A3A3E]"
                                 >
-                                  {label.name}
+                                  {category} ({count})
                                 </span>
                               ))}
-                            </div>
-                          )}
-                        </details>
+                          </div>
+                        </div>
                       </div>
-                    ))
-                  ) : (
+                    );
+                  })()}
+
+              </motion.div>
+            </div>
+
+            <div className="w-full lg:w-1/2">
+                <div className="flex items-center justify-between mb-4">
+                  <h2 className="text-base sm:text-xl font-bold text-white">
+                    Issues ({issues.length})
+                  </h2>
+                  {estimations.length > 0 && (
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={sortBy}
+                        onChange={(e) => setSortBy(e.target.value as any)}
+                        className="text-xs px-2 py-1 bg-[#2A2A2E] border border-[#3A3A3E] rounded text-gray-300 focus:outline-none focus:ring-1 focus:ring-white"
+                      >
+                        <option value="number">Issue #</option>
+                        <option value="cost">Cost</option>
+                        <option value="complexity">Complexity</option>
+                        <option value="title">Title</option>
+                      </select>
+                      <button
+                        onClick={() => setSortOrder(sortOrder === "asc" ? "desc" : "asc")}
+                        className="text-xs px-2 py-1 bg-[#2A2A2E] border border-[#3A3A3E] rounded text-gray-300 hover:bg-[#3A3A3E]"
+                      >
+                        {sortOrder === "asc" ? "↑" : "↓"}
+                      </button>
+                      <input
+                        type="text"
+                        placeholder="Search..."
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        className="text-xs px-2 py-1 bg-[#2A2A2E] border border-[#3A3A3E] rounded text-gray-300 placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-white w-32"
+                      />
+                    </div>
+                  )}
+                </div>
+              <motion.div
+                initial={{ opacity: 0, x: 50 }}
+                animate={{ opacity: 1, x: 0 }}
+                transition={{ delay: 0.4, duration: 0.5 }}
+                  className="flex flex-col overflow-y-auto gap-3 sm:gap-4 pb-4 max-h-[70vh]"
+                style={{ scrollbarWidth: "thin" }}
+              >
+                  {issues.length > 0 ? (() => {
+                    // Filter and sort issues
+                    let filteredIssues = issues.filter((issue) => {
+                      if (searchQuery) {
+                        const query = searchQuery.toLowerCase();
+                        const matchesTitle = issue.title.toLowerCase().includes(query);
+                        const matchesNumber = issue.number.toString().includes(query);
+                        const estimation = estimations.find(e => e.issue_number === issue.number);
+                        const matchesCost = estimation?.estimated_cost.toString().includes(query);
+                        const matchesComplexity = estimation?.complexity.toLowerCase().includes(query);
+                        const matchesCategory = estimation?.category_tag.toLowerCase().includes(query);
+                        return matchesTitle || matchesNumber || matchesCost || matchesComplexity || matchesCategory;
+                      }
+                      return true;
+                    });
+
+                    // Sort issues
+                    filteredIssues = [...filteredIssues].sort((a, b) => {
+                      const estA = estimations.find(e => e.issue_number === a.number);
+                      const estB = estimations.find(e => e.issue_number === b.number);
+                      
+                      if (!estA && !estB) return 0;
+                      if (!estA) return 1;
+                      if (!estB) return -1;
+
+                      let comparison = 0;
+                      switch (sortBy) {
+                        case "cost":
+                          comparison = estA.estimated_cost - estB.estimated_cost;
+                          break;
+                        case "complexity":
+                          const complexityOrder = { "Simple": 1, "Medium": 2, "Complex": 3, "Epic": 4 };
+                          comparison = (complexityOrder[estA.complexity as keyof typeof complexityOrder] || 0) - 
+                                      (complexityOrder[estB.complexity as keyof typeof complexityOrder] || 0);
+                          break;
+                        case "title":
+                          comparison = a.title.localeCompare(b.title);
+                          break;
+                        case "number":
+                        default:
+                          comparison = a.number - b.number;
+                          break;
+                      }
+                      return sortOrder === "asc" ? comparison : -comparison;
+                    });
+
+                    return filteredIssues.map((issue) => {
+                      const estimation = estimations.find(
+                        (e) => e.issue_number === issue.number
+                      );
+                      return (
+                  <div key={issue.id} className="w-full">
+                          <details
+                            className="bg-[#1A1A1E] rounded-lg border border-[#2A2A2E] p-3 sm:p-4 cursor-pointer group"
+                          >
+                            <summary className="font-semibold text-sm sm:text-lg text-white list-none">
+                              <div className="flex flex-col gap-2">
+                                <div className="flex items-center justify-between">
+                                  <span className="hover:text-gray-300 flex-1">
+                                    {issue.title}{" "}
+                                    <span className="text-gray-500">
+                                      (#{issue.number})
+                                    </span>
+                                  </span>
+                                  <svg
+                                    className="w-5 h-5 text-gray-400 transition-transform group-open:rotate-180 flex-shrink-0 ml-2"
+                                    fill="none"
+                                    stroke="currentColor"
+                                    viewBox="0 0 24 24"
+                                  >
+                                    <path
+                                      strokeLinecap="round"
+                                      strokeLinejoin="round"
+                                      strokeWidth={2}
+                                      d="M19 9l-7 7-7-7"
+                                    />
+                                  </svg>
+                                </div>
+                                {estimation && (
+                                  <div className="flex flex-wrap gap-2 items-center text-xs sm:text-sm font-normal">
+                                    <span className="px-2 py-1 bg-blue-600 text-white rounded-md">
+                                      {estimation.complexity}
+                                    </span>
+                                    <span className="px-2 py-1 bg-green-600 text-white rounded-md">
+                                      ${estimation.estimated_cost}
+                                    </span>
+                                    <div className="relative group inline-block">
+                                      <span className="px-2 py-1 bg-purple-600 text-white rounded-md inline-flex items-center gap-1">
+                                        {estimation.category_tag.split(" - ")[0]}
+                                        <svg className="w-3 h-3 opacity-70" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                                        </svg>
+                                      </span>
+                                      <div className="absolute left-0 bottom-full mb-2 w-64 p-3 bg-[#2A2A2E] border border-[#3A3A3E] rounded-md shadow-lg opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all duration-200 z-50">
+                                        <div className="text-xs text-gray-300">
+                                          <div className="font-semibold text-white mb-2">{estimation.category_tag}</div>
+                                          <div className="text-gray-400 mb-3">Category Tags (Higher score = More difficult):</div>
+                                          <div className="space-y-1 text-xs">
+                                            <div>Expert-level - 100/100</div>
+                                            <div>Architecture - 90/100</div>
+                                            <div>Critical Fix - 80/100</div>
+                                            <div>Documentation - 70/100</div>
+                                            <div>Refactoring - 60/100</div>
+                                            <div>Backend - 50/100</div>
+                                            <div>Frontend - 40/100</div>
+                                            <div>Bug Fix - 30/100</div>
+                                            <div>Enhancement - 20/100</div>
+                                            <div>Configuration - 10/100</div>
+                                            <div>Documentation/Config - 0/100</div>
+                                          </div>
+                                        </div>
+                                        <div className="absolute left-4 bottom-0 transform translate-y-full">
+                                          <div className="w-0 h-0 border-l-4 border-r-4 border-t-4 border-transparent border-t-[#3A3A3E]"></div>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                      </summary>
+                            <div className="mt-3 text-sm sm:text-base text-gray-300">
+                              {issueSummaries[issue.number] ? (
+                                <div className="prose-invert prose prose-sm max-w-none">
+                                  <ReactMarkdown
+                                    remarkPlugins={[remarkGfm]}
+                                    rehypePlugins={[rehypeRaw, rehypeSanitize]}
+                                  >
+                                    {issueSummaries[issue.number]}
+                                  </ReactMarkdown>
+                                </div>
+                              ) : (
+                                <div className="flex items-center gap-2 text-gray-400 italic">
+                                  <div className="animate-spin h-4 w-4 border-2 border-gray-400 border-t-transparent rounded-full"></div>
+                                  Generating summary...
+                                </div>
+                              )}
+                            </div>
+                            {estimation && (
+                              <>
+                                {estimation.key_context && (
+                                  <div className="mt-3 p-2 bg-[#2A2A2E] rounded border border-[#3A3A3E]">
+                                    <div className="text-xs text-gray-400 mb-1">Technical Context:</div>
+                                    <div className="text-sm text-gray-300">{estimation.key_context}</div>
+                                  </div>
+                                )}
+                                {estimation.affected_files && estimation.affected_files.length > 0 && (
+                                  <div className="mt-2">
+                                    <div className="text-xs text-gray-400 mb-1">Affected Files:</div>
+                                    <div className="flex flex-wrap gap-1">
+                                      {estimation.affected_files.map((file, idx) => (
+                                        <code
+                                          key={idx}
+                                          className="px-2 py-1 bg-[#2A2A2E] text-xs text-gray-300 rounded border border-[#3A3A3E] font-mono"
+                                        >
+                                          {file}
+                                        </code>
+                                      ))}
+                                    </div>
+                                  </div>
+                                )}
+                              </>
+                            )}
+                            {issue.labels.length > 0 && (
+                              <div className="mt-2 flex gap-2 flex-wrap">
+                                {issue.labels.map((label, idx) => (
+                                  <span
+                                    key={idx}
+                                    className="px-2 py-1 bg-[#2A2A2E] text-gray-300 rounded-md text-xs sm:text-sm font-medium border border-[#3A3A3E]"
+                                  >
+                                    {label.name}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            <div className="mt-3 flex items-center justify-between">
+                              <a
+                                href={issue.html_url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-xs text-gray-500 hover:text-blue-400 underline"
+                              >
+                                View on GitHub →
+                              </a>
+                              {estimation && (
+                                <button
+                                  onClick={async (e) => {
+                                    // Strip markdown and format nicely
+                                    const stripMarkdown = (text: string) => {
+                                      return text
+                                        .replace(/\*\*(.*?)\*\*/g, '$1') // Bold
+                                        .replace(/\*(.*?)\*/g, '$1') // Italic
+                                        .replace(/`(.*?)`/g, '$1') // Code
+                                        .replace(/#{1,6}\s?(.*)/g, '$1') // Headers
+                                        .replace(/\[([^\]]+)\]\([^\)]+\)/g, '$1') // Links
+                                        .replace(/^\s*[-*+]\s+/gm, '• ') // Lists
+                                        .trim();
+                                    };
+
+                                    const cleanBody = issue.body 
+                                      ? stripMarkdown(issue.body).substring(0, 800)
+                                      : "No description provided.";
+
+                                    const context = [
+                                      `Issue #${issue.number}: ${issue.title}`,
+                                      `\n\nDescription:\n${cleanBody}`,
+                                      estimation.key_context ? `\n\nTechnical Context:\n${estimation.key_context}` : "",
+                                      estimation.affected_files && estimation.affected_files.length > 0
+                                        ? `\n\nAffected Files:\n${estimation.affected_files.map(f => `  • ${f}`).join("\n")}`
+                                        : "",
+                                      `\n\nEstimation Details:`,
+                                      `  Complexity: ${estimation.complexity}`,
+                                      `  Estimated Cost: $${estimation.estimated_cost}`,
+                                      `  Category: ${estimation.category_tag}`,
+                                      `\n\nGitHub URL: ${issue.html_url}`,
+                                    ].join("");
+                                    await navigator.clipboard.writeText(context);
+                                    // Show feedback
+                                    const btn = e.currentTarget;
+                                    const originalText = btn.textContent;
+                                    btn.textContent = "✓ Copied!";
+                                    setTimeout(() => {
+                                      btn.textContent = originalText;
+                                    }, 2000);
+                                  }}
+                                  className="text-xs px-3 py-1 bg-[#2A2A2E] hover:bg-[#3A3A3E] text-gray-300 rounded border border-[#3A3A3E] transition-colors"
+                                >
+                                  Copy Context
+                                </button>
+                              )}
+                            </div>
+                    </details>
+                  </div>
+                      );
+                    });
+                  })() : (
                     <div className="bg-[#1A1A1E] rounded-lg border border-[#2A2A2E] p-4 text-center text-gray-400">
                       No open issues found
                     </div>
                   )}
-                </motion.div>
+              </motion.div>
               </div>
             </div>
           </div>
