@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { Octokit } from "@octokit/rest";
 
 export async function POST(request: NextRequest) {
+  const startTime = Date.now();
   try {
     const { owner, repo, userToken } = await request.json();
 
@@ -35,12 +36,14 @@ export async function POST(request: NextRequest) {
     const commitSha = branchData.commit.sha;
 
     // Get full tree using the commit SHA
+    const treeStartTime = Date.now();
     const { data: treeData } = await octokit.rest.git.getTree({
       owner,
       repo,
       tree_sha: commitSha,
       recursive: "1",
     });
+    const treeFetchTime = Date.now() - treeStartTime;
 
     // Build directory structure
     let digest = "Directory structure:\n";
@@ -143,11 +146,14 @@ export async function POST(request: NextRequest) {
 
     const shortSha = commitSha.substring(0, 16); // Use 16 chars for better uniqueness
     const filename = `${owner}-${repo}-${shortSha}.txt`;
+    const totalTime = Date.now() - startTime;
 
     return NextResponse.json({
       content: digest,
       filename,
       totalFiles,
+      processingTime: totalTime,
+      treeFetchTime,
     });
   } catch (error: any) {
     console.error("Digest error:", error);

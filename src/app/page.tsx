@@ -59,6 +59,13 @@ export default function Home() {
   const [issueSummaries, setIssueSummaries] = useState<Record<number, string>>(
     {}
   );
+  const [estimatedTimeRemaining, setEstimatedTimeRemaining] = useState<number | null>(null);
+  const [avgTimePerIssue, setAvgTimePerIssue] = useState<number | null>(null);
+  const [digestEstimatedTime, setDigestEstimatedTime] = useState<number | null>(null);
+  const [processingStartTime, setProcessingStartTime] = useState<number | null>(null);
+  const [digestStartTime, setDigestStartTime] = useState<number | null>(null);
+  const [digestElapsedTime, setDigestElapsedTime] = useState<number>(0);
+  const [progressPercentage, setProgressPercentage] = useState<number>(0);
   const [sortBy, setSortBy] = useState<"cost" | "complexity" | "title" | "number">("number");
   const [sortOrder, setSortOrder] = useState<"asc" | "desc">("desc");
   const [filterLabel, setFilterLabel] = useState<string>("");
@@ -98,6 +105,30 @@ export default function Home() {
       } catch (e) {
         console.error("Failed to load preferences:", e);
       }
+    }
+  }, []);
+
+  // Load cached estimations from localStorage
+  const loadCachedEstimations = useCallback((repoKey: string): IssueEstimation[] => {
+    if (typeof window === "undefined") return [];
+    try {
+      const cached = localStorage.getItem(`estimations_${repoKey}`);
+      if (cached) {
+        return JSON.parse(cached);
+      }
+    } catch (e) {
+      console.error("Failed to load cached estimations:", e);
+    }
+    return [];
+  }, []);
+
+  // Save estimations to localStorage
+  const saveEstimationsToCache = useCallback((repoKey: string, estimates: IssueEstimation[]) => {
+    if (typeof window === "undefined") return;
+    try {
+      localStorage.setItem(`estimations_${repoKey}`, JSON.stringify(estimates));
+    } catch (e) {
+      console.error("Failed to save estimations to cache:", e);
     }
   }, []);
 
@@ -156,6 +187,11 @@ export default function Home() {
   const buildDigest = useCallback(
     async (owner: string, repo: string, token?: string) => {
       try {
+        const startTime = Date.now();
+        setDigestStartTime(startTime);
+        setDigestEstimatedTime(null);
+        setDigestElapsedTime(0);
+        
         // Use server-side API route for secure token handling
         const response = await fetch("/api/digest", {
           method: "POST",
@@ -175,13 +211,25 @@ export default function Home() {
         }
 
         const data = await response.json();
+        
+        // Store estimated time for future reference
+        if (data.treeFetchTime) {
+          setDigestEstimatedTime(data.treeFetchTime);
+        }
+        
+        setDigestStartTime(null);
+        setDigestElapsedTime(0);
         return {
           content: data.content,
           filename: data.filename,
           isReady: true,
+          processingTime: data.processingTime,
+          treeFetchTime: data.treeFetchTime,
         };
       } catch (err) {
         console.error("Error building digest:", err);
+        setDigestStartTime(null);
+        setDigestElapsedTime(0);
         throw err;
       }
     },
@@ -192,84 +240,184 @@ export default function Home() {
     try {
       setIsEstimating(true);
       setEstimationProgress(`Analyzing ${issues.length} issues...`);
+      setEstimatedTimeRemaining(null);
+      setAvgTimePerIssue(null);
+      setProgressPercentage(0);
+      setProcessingStartTime(Date.now());
 
-      if (useStreaming) {
-        // Streaming mode: process in batches
-        const batchSize = 10;
+      // Create cache key from repo URL
+      const repoKey = `${owner}/${repo}`;
+      
+      // Load cached estimations
+      const cachedEstimations = loadCachedEstimations(repoKey);
+      const cachedIssueNumbers = new Set(cachedEstimations.map(e => e.issue_number));
+      
+      // Filter out issues that are already cached
+      const issuesToEstimate = issues.filter(issue => !cachedIssueNumbers.has(issue.number));
+      const totalToEstimate = issuesToEstimate.length;
+      
+      // Start with cached estimates
+      let allEstimates: IssueEstimation[] = [...cachedEstimations];
+      const initialCachedCount = cachedEstimations.length;
+
+      if (totalToEstimate > 0) {
+        // Dynamic batch size based on number of issues
+        // For large repos (500+), use larger batches for efficiency
+        const batchSize = issues.length > 500 ? 30 : issues.length > 200 ? 25 : 20;
         let startIndex = 0;
-        const allEstimates: IssueEstimation[] = [];
+        const estimationStartTime = Date.now();
+        let cumulativeAvgTime = null;
+        let consecutiveErrors = 0;
+        const maxConsecutiveErrors = 3;
 
-        while (startIndex < issues.length) {
-          const response = await fetch("/api/estimate-stream", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              issues: issues.map((issue) => ({
-                number: issue.number,
-                title: issue.title,
-                body: issue.body,
-                labels: issue.labels,
-                html_url: issue.html_url,
-              })),
-              readme: "",
-              startIndex,
-              batchSize,
-            }),
-          });
+        // Process ALL issues - don't stop until we've attempted all
+        while (startIndex < issuesToEstimate.length) {
+          try {
+            const batchStartTime = Date.now();
+            const response = await fetch("/api/estimate-stream", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                issues: issuesToEstimate.map((issue) => ({
+                  number: issue.number,
+                  title: issue.title,
+                  body: issue.body,
+                  labels: issue.labels,
+                  html_url: issue.html_url,
+                })),
+                readme: "",
+                startIndex,
+                batchSize,
+              }),
+            });
 
-          if (!response.ok) {
-            throw new Error(`Estimation failed: ${response.statusText}`);
+            if (!response.ok) {
+              throw new Error(`Estimation failed: ${response.statusText}`);
+            }
+
+            const data = await response.json();
+            const batchEstimates = data.estimates.map((est: any) => ({
+              ...est,
+              estimated_cost: Math.round(est.estimated_cost * costMultiplier),
+            }));
+            
+            allEstimates.push(...batchEstimates);
+            consecutiveErrors = 0; // Reset error counter on success
+            
+            // Update average time per issue (use exponential moving average for better estimate)
+            if (data.avgTimePerIssue) {
+              if (cumulativeAvgTime === null) {
+                cumulativeAvgTime = data.avgTimePerIssue;
+              } else {
+                // Exponential moving average: 70% old, 30% new
+                cumulativeAvgTime = cumulativeAvgTime * 0.7 + data.avgTimePerIssue * 0.3;
+              }
+              setAvgTimePerIssue(cumulativeAvgTime);
+            }
+            
+            // Calculate progress
+            const processed = allEstimates.length - initialCachedCount;
+            const remaining = totalToEstimate - processed;
+            
+            // Update progress percentage
+            const percentage = Math.min(100, Math.round((processed / totalToEstimate) * 100));
+            setProgressPercentage(percentage);
+            
+            // Calculate estimated time remaining
+            if (cumulativeAvgTime && remaining > 0) {
+              const estimatedMs = remaining * cumulativeAvgTime;
+              setEstimatedTimeRemaining(estimatedMs);
+            } else {
+              setEstimatedTimeRemaining(null);
+            }
+
+            setEstimations([...allEstimates]);
+            setEstimationProgress(
+              `Processed ${processed}/${totalToEstimate} issues${remaining > 0 && cumulativeAvgTime ? ` (~${Math.ceil((remaining * cumulativeAvgTime) / 1000)}s remaining)` : ''}...`
+            );
+
+            // Save to cache after each batch
+            saveEstimationsToCache(repoKey, allEstimates);
+
+            // Check if we should continue
+            if (!data.hasMore || startIndex + batchSize >= issuesToEstimate.length) {
+              // If we've processed all issues or API says no more, verify we have all
+              if (allEstimates.length < issues.length) {
+                // Missing some issues - continue processing
+                startIndex = data.nextIndex || (startIndex + batchSize);
+              } else {
+                break;
+              }
+            } else {
+              startIndex = data.nextIndex;
+            }
+          } catch (batchError) {
+            consecutiveErrors++;
+            console.error(`Batch error (${consecutiveErrors}/${maxConsecutiveErrors}):`, batchError);
+            
+            if (consecutiveErrors >= maxConsecutiveErrors) {
+              console.error("Too many consecutive errors, stopping estimation");
+              setError("Estimation stopped due to multiple errors. Some issues may be missing.");
+              break;
+            }
+            
+            // Continue to next batch even on error
+            startIndex += batchSize;
+            
+            // Add fallback estimates for failed batch
+            const failedBatch = issuesToEstimate.slice(startIndex - batchSize, startIndex);
+            const fallbackEstimates = failedBatch.map(issue => ({
+              issue_number: issue.number,
+              title: issue.title,
+              complexity: "1-2d",
+              estimated_cost: 250,
+              category_tag: "Enhancement - 20/100",
+              labels: issue.labels.map((l: any) => l.name).join(", ") || "None",
+              url: issue.html_url,
+              affected_files: [],
+              key_context: "",
+            }));
+            
+            allEstimates.push(...fallbackEstimates);
+            setEstimations([...allEstimates]);
+            saveEstimationsToCache(repoKey, allEstimates);
           }
-
-          const data = await response.json();
-          allEstimates.push(...data.estimates.map((est: any) => ({
-            ...est,
-            estimated_cost: Math.round(est.estimated_cost * costMultiplier),
-          })));
-
+        }
+        
+        // Final check: ensure we have estimates for ALL issues
+        const finalEstimatesMap = new Map(allEstimates.map(e => [e.issue_number, e]));
+        const missingIssues = issues.filter(issue => !finalEstimatesMap.has(issue.number));
+        
+        if (missingIssues.length > 0) {
+          console.log(`Adding fallback estimates for ${missingIssues.length} missing issues`);
+          const fallbackEstimates = missingIssues.map(issue => ({
+            issue_number: issue.number,
+            title: issue.title,
+            complexity: "1-2d",
+            estimated_cost: 250,
+            category_tag: "Enhancement - 20/100",
+            labels: issue.labels.map((l: any) => l.name).join(", ") || "None",
+            url: issue.html_url,
+            affected_files: [],
+            key_context: "",
+          }));
+          
+          allEstimates.push(...fallbackEstimates);
           setEstimations([...allEstimates]);
-          setEstimationProgress(
-            `Processed ${Math.min(startIndex + batchSize, issues.length)}/${issues.length} issues...`
-          );
-
-          if (!data.hasMore) break;
-          startIndex = data.nextIndex;
+          saveEstimationsToCache(repoKey, allEstimates);
         }
       } else {
-        // Non-streaming mode: all at once
-        const response = await fetch("/api/estimate", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            issues: issues.map((issue) => ({
-              number: issue.number,
-              title: issue.title,
-              body: issue.body,
-              labels: issue.labels,
-              html_url: issue.html_url,
-            })),
-            readme: "",
-          }),
-        });
-
-        if (!response.ok) {
-          throw new Error(`Estimation failed: ${response.statusText}`);
-        }
-
-        const data = await response.json();
-        setEstimations(
-          data.estimates.map((est: any) => ({
-            ...est,
-            estimated_cost: Math.round(est.estimated_cost * costMultiplier),
-          }))
-        );
+        // All issues were cached
+        setEstimations(allEstimates);
+        setEstimationProgress("Loaded from cache");
+        setProgressPercentage(100);
       }
 
       setEstimationProgress("");
+      setEstimatedTimeRemaining(null);
+      setProgressPercentage(100);
     } catch (err) {
       console.error("Estimation error:", err);
       setError(
@@ -279,8 +427,10 @@ export default function Home() {
     } finally {
       setIsEstimating(false);
       setEstimationProgress("");
+      setEstimatedTimeRemaining(null);
+      setProcessingStartTime(null);
     }
-  }, [issues, readme, useStreaming, costMultiplier]);
+  }, [issues, readme, useStreaming, costMultiplier, owner, repo, loadCachedEstimations, saveEstimationsToCache]);
 
   const fetchIssueSummary = useCallback(
     async (issue: GitHubIssue) => {
@@ -391,9 +541,14 @@ export default function Home() {
 
           // Start building digest IMMEDIATELY in background (don't wait for README/issues)
           setDigestProgress("Fetching repository tree...");
-          buildDigest(ownerName, repoName, githubToken)
+          const digestPromise = buildDigest(ownerName, repoName, githubToken);
+          digestPromise
             .then((digest) => {
-              setDigestData(digest);
+              setDigestData({
+                content: digest.content,
+                filename: digest.filename,
+                isReady: true,
+              });
               setDigestProgress("");
             })
             .catch((err) => {
@@ -475,13 +630,44 @@ export default function Home() {
       estimations.length === 0 &&
       !isEstimating
     ) {
-      // Small delay to ensure UI has updated
-      const timer = setTimeout(() => {
-        estimateIssues();
-      }, 500);
-      return () => clearTimeout(timer);
+      // Try to load from cache first
+      const repoKey = `${owner}/${repo}`;
+      const cachedEstimations = loadCachedEstimations(repoKey);
+      
+      if (cachedEstimations.length > 0) {
+        // Check if all issues are cached
+        const cachedIssueNumbers = new Set(cachedEstimations.map(e => e.issue_number));
+        const allCached = issues.every(issue => cachedIssueNumbers.has(issue.number));
+        
+        if (allCached) {
+          // All cached, load immediately
+          setEstimations(cachedEstimations);
+        } else {
+          // Some missing, trigger estimation
+          const timer = setTimeout(() => {
+            estimateIssues();
+          }, 500);
+          return () => clearTimeout(timer);
+        }
+      } else {
+        // No cache, trigger estimation
+        const timer = setTimeout(() => {
+          estimateIssues();
+        }, 500);
+        return () => clearTimeout(timer);
+      }
     }
-  }, [isSubmitted, issues, estimations.length, isEstimating, estimateIssues]);
+  }, [isSubmitted, issues, estimations.length, isEstimating, estimateIssues, owner, repo, loadCachedEstimations]);
+
+  // Update elapsed time for digest
+  useEffect(() => {
+    if (digestStartTime) {
+      const interval = setInterval(() => {
+        setDigestElapsedTime(Math.floor((Date.now() - digestStartTime) / 1000));
+      }, 1000);
+      return () => clearInterval(interval);
+    }
+  }, [digestStartTime]);
 
   // Pre-generate summaries for all issues once estimations are complete
   useEffect(() => {
@@ -784,7 +970,7 @@ export default function Home() {
                     <div className="flex-1 relative group">
                       <button
                         onClick={handleDownloadLLMDigest}
-                        disabled={isDownloading}
+                        disabled={isDownloading || (digestProgress && !digestData?.isReady)}
                         className="w-full bg-white hover:bg-gray-200 text-black py-2 px-4 rounded-md transition-colors text-center text-sm font-medium disabled:bg-gray-600 disabled:cursor-not-allowed disabled:text-gray-400"
                       >
                         {isDownloading
@@ -795,6 +981,27 @@ export default function Home() {
                           ? `Preparing... (${digestProgress})`
                           : "Download LLM Context"}
                       </button>
+                      {(digestProgress || digestStartTime) && !digestData?.isReady && (
+                        <div className="mt-3 space-y-2">
+                          {/* Progress Indicator */}
+                          <div className="w-full bg-[#2A2A2E] rounded-full h-2.5 overflow-hidden">
+                            <div className="bg-gradient-to-r from-green-500 to-emerald-500 h-full rounded-full animate-pulse" style={{ width: "60%" }} />
+                          </div>
+                          {/* Time Estimate */}
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="text-gray-400">
+                              {digestProgress || "Fetching repository tree..."}
+                            </span>
+                            {digestStartTime && (
+                              <span className="text-gray-500 font-medium">
+                                {digestEstimatedTime 
+                                  ? `Est. ${Math.ceil(digestEstimatedTime / 1000)}s`
+                                  : `Elapsed: ${digestElapsedTime}s`}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      )}
                       <div className="absolute right-0 top-full mt-1 w-64 p-3 bg-[#2A2A2E] border border-[#3A3A3E] rounded-md shadow-lg opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all duration-200 z-50">
                         <div className="text-xs text-gray-300">
                           Download an LLM-friendly context file containing the repository structure, key files, and codebase overview for AI analysis.
@@ -809,15 +1016,44 @@ export default function Home() {
                   {/* Estimation Buttons */}
                   <div className="flex flex-col sm:flex-row gap-2 mt-2">
                     {estimations.length === 0 ? (
-                      <button
-                        onClick={estimateIssues}
-                        disabled={isEstimating || issues.length === 0}
-                        className="flex-1 bg-white hover:bg-gray-200 text-black py-2 px-4 rounded-md transition-colors text-center text-sm font-medium disabled:bg-gray-600 disabled:cursor-not-allowed disabled:text-gray-400"
-                      >
-                        {isEstimating
-                          ? estimationProgress || "Estimating..."
-                          : "Estimate Issues with AI"}
-                      </button>
+                      <div className="flex-1">
+                        <button
+                          onClick={estimateIssues}
+                          disabled={isEstimating || issues.length === 0}
+                          className="w-full bg-white hover:bg-gray-200 text-black py-2 px-4 rounded-md transition-colors text-center text-sm font-medium disabled:bg-gray-600 disabled:cursor-not-allowed disabled:text-gray-400"
+                        >
+                          {isEstimating
+                            ? estimationProgress || "Estimating..."
+                            : "Estimate Issues with AI"}
+                        </button>
+                        {isEstimating && (
+                          <div className="mt-3 space-y-2">
+                            {/* Progress Bar */}
+                            <div className="w-full bg-[#2A2A2E] rounded-full h-2.5 overflow-hidden">
+                              <div 
+                                className="bg-gradient-to-r from-blue-500 to-cyan-500 h-full rounded-full transition-all duration-300 ease-out"
+                                style={{ width: `${progressPercentage}%` }}
+                              />
+                            </div>
+                            {/* Time Estimate */}
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="text-gray-400">
+                                {Math.round(progressPercentage)}% complete
+                              </span>
+                              {estimatedTimeRemaining && (
+                                <span className="text-gray-500 font-medium">
+                                  Est. {Math.ceil(estimatedTimeRemaining / 1000)}s remaining
+                                </span>
+                              )}
+                              {processingStartTime && !estimatedTimeRemaining && (
+                                <span className="text-gray-500">
+                                  Processing...
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
                     ) : (
                       <div className="flex-1 relative group">
                         <button

@@ -22,8 +22,9 @@ interface EstimationResult {
 }
 
 export async function POST(request: NextRequest) {
+  const startTime = Date.now();
   try {
-    const { issues, readme, startIndex = 0, batchSize = 10 } = await request.json();
+    const { issues, readme, startIndex = 0, batchSize = 20 } = await request.json();
 
     if (!Array.isArray(issues) || issues.length === 0) {
       return NextResponse.json(
@@ -40,17 +41,27 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Process issues in batches for streaming
+    // Process issues in batches for streaming with parallel processing
     const batch = issues.slice(startIndex, startIndex + batchSize);
+    
+    // Process all issues in parallel for better performance
     const results = await Promise.allSettled(
       batch.map((issue: Issue, index: number) =>
         estimateIssue(issue, readme, apiKey, startIndex + index)
       )
     );
 
+    const processingTime = Date.now() - startTime;
+    const avgTimePerIssue = processingTime / batch.length;
+
     const estimates: EstimationResult[] = results.map((result, index) => {
       if (result.status === "fulfilled") {
-        return { ...result.value, status: "completed" as const };
+        // Ensure category_tag always exists
+        const estimate = result.value;
+        if (!estimate.category_tag || estimate.category_tag === "") {
+          estimate.category_tag = "Enhancement - 20/100";
+        }
+        return { ...estimate, status: "completed" as const };
       } else {
         const issue = batch[index];
         return {
@@ -68,12 +79,18 @@ export async function POST(request: NextRequest) {
       }
     });
 
+    // Ensure we return accurate hasMore flag
+    const actualProcessed = startIndex + batch.length;
+    const hasMore = actualProcessed < issues.length;
+
     return NextResponse.json({
       estimates,
-      hasMore: startIndex + batchSize < issues.length,
-      nextIndex: startIndex + batchSize,
-      totalProcessed: startIndex + batchSize,
+      hasMore,
+      nextIndex: actualProcessed,
+      totalProcessed: actualProcessed,
       totalIssues: issues.length,
+      processingTime,
+      avgTimePerIssue,
     });
   } catch (error) {
     console.error("Estimation error:", error);
@@ -149,7 +166,8 @@ Respond with JSON only:
 }`;
 
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 20000);
+      // Increased timeout for better reliability with large batches
+      const timeout = setTimeout(() => controller.abort(), 30000);
 
       const response = await fetch(
         "https://openrouter.ai/api/v1/chat/completions",
@@ -191,12 +209,19 @@ Respond with JSON only:
 
       const estimation = JSON.parse(jsonMatch[0]);
 
+      // Ensure category_tag is always present and valid
+      let categoryTag = estimation.category_tag || "Enhancement - 20/100";
+      // Validate category tag format
+      if (!categoryTag.includes(" - ") || !categoryTag.match(/\d+\/100$/)) {
+        categoryTag = "Enhancement - 20/100";
+      }
+
       return {
         issue_number: issue.number,
         title: issue.title,
         complexity: estimation.complexity || "1-2d",
         estimated_cost: estimation.estimated_cost || 250,
-        category_tag: estimation.category_tag || "Enhancement - 20/100",
+        category_tag: categoryTag,
         labels: labels || "None",
         url: issue.html_url,
         affected_files: estimation.affected_files || [],
@@ -214,14 +239,15 @@ Respond with JSON only:
     }
   }
 
-  // Fallback
+  // Fallback - ensure category_tag is always present
+  const labels = issue.labels.map((l) => l.name).join(", ") || "None";
   return {
     issue_number: issue.number,
     title: issue.title,
     complexity: "1-2d",
     estimated_cost: 250,
     category_tag: "Enhancement - 20/100",
-    labels: issue.labels.map((l) => l.name).join(", ") || "None",
+    labels: labels,
     url: issue.html_url,
     affected_files: [],
     key_context: "",
