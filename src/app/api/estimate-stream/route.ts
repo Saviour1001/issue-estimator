@@ -47,7 +47,7 @@ export async function POST(request: NextRequest) {
     // Process all issues in parallel for better performance
     const results = await Promise.allSettled(
       batch.map((issue: Issue, index: number) =>
-        estimateIssue(issue, readme, apiKey, startIndex + index)
+        estimateIssue(issue, readme, apiKey, startIndex + index, repoStructure)
       )
     );
 
@@ -70,7 +70,7 @@ export async function POST(request: NextRequest) {
           complexity: "1-2d",
           estimated_cost: 250,
           category_tag: "Enhancement - 20/100",
-          labels: issue.labels.map((l) => l.name).join(", ") || "None",
+          labels: issue.labels.map((l: { name: string }) => l.name).join(", ") || "None",
           url: issue.html_url,
           affected_files: [],
           key_context: "",
@@ -105,7 +105,8 @@ async function estimateIssue(
   issue: Issue,
   readme: string,
   apiKey: string,
-  index: number
+  index: number,
+  repoStructure?: string
 ): Promise<Omit<EstimationResult, "status">> {
   // Use better models for technical analysis - balance speed and quality
   const models = [
@@ -121,7 +122,7 @@ async function estimateIssue(
     try {
       const contextSnippet = readme ? readme.substring(0, 500) : "";
       const issueBody = issue.body || "No description.";
-      const labels = issue.labels.map((l) => l.name).join(", ");
+      const labels = issue.labels.map((l: { name: string }) => l.name).join(", ");
       const structureSnippet = repoStructure ? repoStructure.substring(0, 2000) : "";
 
       // Professional technical analysis prompt with repo structure
@@ -232,10 +233,7 @@ Respond with JSON only:
         key_context: estimation.key_context || "",
       };
     } catch (error) {
-      console.error(
-        `Issue #${issue.number} attempt ${attempt + 1}:`,
-        (error as Error).message
-      );
+      // Retry on error
 
       if (attempt >= maxRetries) {
         throw error;
@@ -244,7 +242,7 @@ Respond with JSON only:
   }
 
   // Fallback - ensure category_tag is always present
-  const labels = issue.labels.map((l) => l.name).join(", ") || "None";
+  const labels = issue.labels.map((l: { name: string }) => l.name).join(", ") || "None";
   return {
     issue_number: issue.number,
     title: issue.title,

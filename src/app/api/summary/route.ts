@@ -1,24 +1,24 @@
 import { NextRequest, NextResponse } from "next/server";
 
 export async function POST(request: NextRequest) {
+  let requestBody: { issue?: { title?: string; body?: string; labels?: Array<{ name: string }> } } | null = null;
   try {
-    let requestBody;
     try {
       requestBody = await request.json();
     } catch (jsonError) {
       // Handle malformed JSON
-      console.error("Invalid JSON in request:", jsonError);
+      // Invalid JSON - return error response
       return NextResponse.json(
         { error: "Invalid JSON in request body" },
         { status: 400 }
       );
     }
     
-    const { issue } = requestBody;
-
-    if (!issue) {
+    if (!requestBody || !requestBody.issue) {
       return NextResponse.json({ error: "No issue provided" }, { status: 400 });
     }
+    
+    const { issue } = requestBody;
 
     const apiKey = process.env.OPENROUTER_API_KEY;
     if (!apiKey) {
@@ -150,7 +150,7 @@ CRITICAL REQUIREMENTS:
 
         // Try extracting from lines
         if (!whatMatch || !whyMatch || !howMatch) {
-          const lines = summary.split('\n').map(line => line.trim()).filter(line => line.length > 0);
+          const lines = summary.split('\n').map((line: string) => line.trim()).filter((line: string) => line.length > 0);
           for (const line of lines) {
             if (!whatMatch && /what:/i.test(line)) {
               whatMatch = line.match(/what:\s*(.+)/i);
@@ -189,7 +189,7 @@ CRITICAL REQUIREMENTS:
         return NextResponse.json({ summary });
       } catch (error) {
         lastError = error as Error;
-        console.error(`Summary generation failed with ${model}:`, error);
+        // Try next model
         // Try next model
         continue;
       }
@@ -202,9 +202,9 @@ CRITICAL REQUIREMENTS:
       summary: fallbackSummary,
     });
   } catch (error) {
-    console.error("Summary error:", error);
+    // Error handled - return fallback summary
     // Always return a valid summary format, even on error
-    const fallbackSummary = `**What:** ${issue?.title || "Issue analysis"}\n**Why:** Address the requirements described in the issue\n**How:** Review issue details and implement the necessary changes`;
+    const fallbackSummary = `**What:** ${requestBody?.issue?.title || "Issue analysis"}\n**Why:** Address the requirements described in the issue\n**How:** Review issue details and implement the necessary changes`;
     
     return NextResponse.json(
       {

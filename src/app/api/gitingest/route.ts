@@ -81,7 +81,7 @@ export async function POST(request: NextRequest) {
       filename: `${owner}-${repo}-gitingest.txt`,
     });
   } catch (error: any) {
-    console.error("Gitingest API error:", error);
+    // Error handled below
     return NextResponse.json(
       {
         error: error.message || "Failed to fetch from Gitingest",

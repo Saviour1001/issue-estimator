@@ -135,7 +135,7 @@ export default function Home() {
   const [isSubmitted, setIsSubmitted] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [isPrefetching, setIsPrefetching] = useState(false);
-  const [readme, setReadme] = useState("");
+  const [, setReadme] = useState("");
   const [issues, setIssues] = useState<GitHubIssue[]>([]);
   const [error, setError] = useState("");
   const [owner, setOwner] = useState("");
@@ -153,7 +153,7 @@ export default function Home() {
   const [estimatedTimeRemaining, setEstimatedTimeRemaining] = useState<
     number | null
   >(null);
-  const [avgTimePerIssue, setAvgTimePerIssue] = useState<number | null>(null);
+  const [, setAvgTimePerIssue] = useState<number | null>(null);
   const [processingStartTime, setProcessingStartTime] = useState<number | null>(
     null
   );
@@ -170,7 +170,6 @@ export default function Home() {
   const [filterCategory, setFilterCategory] = useState<string>("");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [costMultiplier, setCostMultiplier] = useState<number>(1);
-  const [showAnalytics, setShowAnalytics] = useState<boolean>(false);
   const [recentRepos, setRecentRepos] = useState<string[]>([]);
 
   // Load from localStorage on mount
@@ -184,8 +183,8 @@ export default function Home() {
     if (savedRepos) {
       try {
         setRecentRepos(JSON.parse(savedRepos));
-      } catch (e) {
-        console.error("Failed to load recent repos:", e);
+      } catch {
+        // Silent fail - non-critical
       }
     }
 
@@ -197,8 +196,8 @@ export default function Home() {
       try {
         const prefs = JSON.parse(savedPrefs);
         setCostMultiplier(prefs.costMultiplier || 1);
-      } catch (e) {
-        console.error("Failed to load preferences:", e);
+      } catch {
+        // Silent fail - non-critical
       }
     }
   }, []);
@@ -212,8 +211,8 @@ export default function Home() {
         if (cached) {
           return JSON.parse(cached);
         }
-      } catch (e) {
-        console.error("Failed to load cached estimations:", e);
+      } catch {
+        // Silent fail - fallback to empty array
       }
       return [];
     },
@@ -229,8 +228,8 @@ export default function Home() {
           `estimations_${repoKey}`,
           JSON.stringify(estimates)
         );
-      } catch (e) {
-        console.error("Failed to save estimations to cache:", e);
+      } catch {
+        // Silent fail - non-critical, cache is optional
       }
     },
     []
@@ -308,8 +307,8 @@ export default function Home() {
           const data = await response.json();
           if (data.tree) setDirectoryTree(data.tree);
         }
-      } catch (err) {
-        console.error("Failed to fetch directory tree:", err);
+      } catch {
+        // Silent fail - directory tree is optional
       } finally {
         setIsLoadingTree(false);
       }
@@ -342,7 +341,7 @@ export default function Home() {
       const totalToEstimate = issuesToEstimate.length;
 
       // Start with cached estimates
-      let allEstimates: IssueEstimation[] = [...cachedEstimations];
+      const allEstimates: IssueEstimation[] = [...cachedEstimations];
       const initialCachedCount = cachedEstimations.length;
 
       if (totalToEstimate > 0) {
@@ -351,7 +350,6 @@ export default function Home() {
         const batchSize =
           issues.length > 500 ? 30 : issues.length > 200 ? 25 : 20;
         let startIndex = 0;
-        const estimationStartTime = Date.now();
         let cumulativeAvgTime = null;
         let consecutiveErrors = 0;
         const maxConsecutiveErrors = 3;
@@ -359,7 +357,6 @@ export default function Home() {
         // Process ALL issues - don't stop until we've attempted all
         while (startIndex < issuesToEstimate.length) {
           try {
-            const batchStartTime = Date.now();
             const response = await fetch("/api/estimate-stream", {
               method: "POST",
               headers: {
@@ -385,10 +382,12 @@ export default function Home() {
             }
 
             const data = await response.json();
-            const batchEstimates = data.estimates.map((est: any) => ({
-              ...est,
-              estimated_cost: Math.round(est.estimated_cost * costMultiplier),
-            }));
+            const batchEstimates = data.estimates.map(
+              (est: IssueEstimation) => ({
+                ...est,
+                estimated_cost: Math.round(est.estimated_cost * costMultiplier),
+              })
+            );
 
             allEstimates.push(...batchEstimates);
             consecutiveErrors = 0; // Reset error counter on success
@@ -459,17 +458,14 @@ export default function Home() {
             } else {
               startIndex = data.nextIndex;
             }
-          } catch (batchError) {
+          } catch {
             consecutiveErrors++;
-            console.error(
-              `Batch error (${consecutiveErrors}/${maxConsecutiveErrors}):`,
-              batchError
-            );
+            // Log error but continue processing
 
             if (consecutiveErrors >= maxConsecutiveErrors) {
-              console.error("Too many consecutive errors, stopping estimation");
+              // Too many errors - stop processing
               setError(
-                "Estimation stopped due to multiple errors. Some issues may be missing."
+                "Estimation encountered multiple errors. Some issues may have default estimates. You can try again later."
               );
               break;
             }
@@ -488,7 +484,9 @@ export default function Home() {
               complexity: "1-2d",
               estimated_cost: 250,
               category_tag: "Enhancement - 20/100",
-              labels: issue.labels.map((l: any) => l.name).join(", ") || "None",
+              labels:
+                issue.labels.map((l: { name: string }) => l.name).join(", ") ||
+                "None",
               url: issue.html_url,
               affected_files: [],
               key_context: "",
@@ -509,16 +507,16 @@ export default function Home() {
         );
 
         if (missingIssues.length > 0) {
-          console.log(
-            `Adding fallback estimates for ${missingIssues.length} missing issues`
-          );
+          // Add fallback estimates for missing issues
           const fallbackEstimates = missingIssues.map((issue) => ({
             issue_number: issue.number,
             title: issue.title,
             complexity: "1-2d",
             estimated_cost: 250,
             category_tag: "Enhancement - 20/100",
-            labels: issue.labels.map((l: any) => l.name).join(", ") || "None",
+            labels:
+              issue.labels.map((l: { name: string }) => l.name).join(", ") ||
+              "None",
             url: issue.html_url,
             affected_files: [],
             key_context: "",
@@ -541,10 +539,15 @@ export default function Home() {
       setEstimatedTimeRemaining(null);
       setProgressPercentage(100);
     } catch (err) {
-      console.error("Estimation error:", err);
+      // Error handled below with user-friendly message
+      const errorMsg =
+        err instanceof Error ? err.message : "Unknown error occurred";
       setError(
-        "Failed to estimate issues. " +
-          (err instanceof Error ? err.message : "")
+        errorMsg.includes("API") ||
+          errorMsg.includes("network") ||
+          errorMsg.includes("fetch")
+          ? "Unable to connect to estimation service. Please check your connection and try again."
+          : "Failed to estimate issues. Please try again or refresh the page."
       );
     } finally {
       setIsEstimating(false);
@@ -607,8 +610,8 @@ export default function Home() {
           [issue.number]: data.summary,
         }));
         return data.summary;
-      } catch (err) {
-        console.error("Summary error:", err);
+      } catch {
+        // Silent fail - summary is optional
         // Always return a properly formatted summary, even on error
         const fallback = `**What:** ${issue.title}\n**Why:** Address the requirements described in the issue\n**How:** Review issue details and implement the necessary changes`;
         setIssueSummaries((prev) => ({
@@ -683,11 +686,6 @@ export default function Home() {
       setIsPrefetching(true);
       const timeoutId = setTimeout(async () => {
         try {
-          // Parse URL to get owner and repo
-          const urlParts = new URL(repoUrl).pathname.split("/").filter(Boolean);
-          const ownerName = urlParts[0];
-          const repoName = urlParts[1];
-
           // No need to prefetch - user will open Gitingest directly when needed
 
           // Prefetch README and issues
@@ -695,7 +693,7 @@ export default function Home() {
           setPrefetchedData(data);
 
           setError("");
-        } catch (err) {
+        } catch {
           // Silent fail for prefetch
           setPrefetchedData(null);
         } finally {
@@ -723,8 +721,10 @@ export default function Home() {
       if (ownerName && repoName) {
         fetchDirectoryTree(ownerName, repoName);
       }
-    } catch (err) {
-      setError("Invalid GitHub URL");
+    } catch {
+      setError(
+        "Please enter a valid GitHub repository URL (e.g., https://github.com/owner/repo)"
+      );
       return;
     }
 
@@ -737,7 +737,7 @@ export default function Home() {
           const updated = [repoUrl, ...repos].slice(0, 10);
           localStorage.setItem("recentRepos", JSON.stringify(updated));
         }
-      } catch (e) {
+      } catch {
         // Silent fail
       }
     }
@@ -757,10 +757,18 @@ export default function Home() {
       setIssues(data.issues);
       setIsSubmitted(true);
     } catch (err) {
-      const errorMessage =
+      const errorMsg =
         err instanceof Error ? err.message : "Failed to fetch data";
-      setError(errorMessage);
-      console.error("Error fetching data:", err);
+      setError(
+        errorMsg.includes("404") || errorMsg.includes("Not Found")
+          ? "Repository not found. Please check the URL and try again."
+          : errorMsg.includes("403") || errorMsg.includes("Forbidden")
+          ? "Access denied. If this is a private repository, please provide a GitHub token."
+          : errorMsg.includes("rate limit") || errorMsg.includes("429")
+          ? "Rate limit exceeded. Please wait a moment and try again."
+          : "Failed to fetch repository data. Please check the URL and try again."
+      );
+      // Error handled below with user-friendly message
     } finally {
       setIsLoading(false);
     }
@@ -862,7 +870,7 @@ export default function Home() {
     processBatch(0);
   }, [
     isSubmitted,
-    issues.length,
+    issues,
     estimations.length,
     issueSummaries,
     fetchIssueSummary,
@@ -1192,8 +1200,8 @@ export default function Home() {
                                     btn.textContent = originalText;
                                     btn.classList.remove("bg-green-600");
                                   }, 2000);
-                                } catch (err) {
-                                  console.error("Failed to copy:", err);
+                                } catch {
+                                  // Silent fail - user can try again
                                 }
                               }}
                               className="text-xs px-2 py-1 bg-[#2A2A2E] hover:bg-[#3A3A3E] text-gray-300 rounded border border-[#3A3A3E] transition-colors"
@@ -1493,7 +1501,15 @@ export default function Home() {
                     <div className="flex items-center gap-2">
                       <select
                         value={sortBy}
-                        onChange={(e) => setSortBy(e.target.value as any)}
+                        onChange={(e) =>
+                          setSortBy(
+                            e.target.value as
+                              | "cost"
+                              | "complexity"
+                              | "title"
+                              | "number"
+                          )
+                        }
                         className="text-xs px-2 py-1 bg-[#2A2A2E] border border-[#3A3A3E] rounded text-gray-300 focus:outline-none focus:ring-1 focus:ring-white"
                       >
                         <option value="number">Issue #</option>
@@ -1546,62 +1562,61 @@ export default function Home() {
                     </div>
                   ) : issues.length > 0 ? (
                     (() => {
-                      // Memoized filtered and sorted issues for performance
-                      const filteredAndSortedIssues = useMemo(() => {
-                        // Create estimation lookup map for O(1) access
-                        const estimationMap = new Map(
-                          estimations.map((e) => [e.issue_number, e])
-                        );
+                      // Create estimation lookup map for O(1) access
+                      const estimationMap = new Map(
+                        estimations.map((e) => [e.issue_number, e])
+                      );
 
-                        // Filter issues
-                        let filtered = issues.filter((issue) => {
-                          const estimation = estimationMap.get(issue.number);
+                      // Filter issues
+                      const filtered = issues.filter((issue) => {
+                        const estimation = estimationMap.get(issue.number);
 
-                          if (filterCategory && estimation) {
-                            const category =
-                              estimation.category_tag.split(" - ")[0];
-                            if (category !== filterCategory) return false;
-                          }
+                        if (filterCategory && estimation) {
+                          const category =
+                            estimation.category_tag.split(" - ")[0];
+                          if (category !== filterCategory) return false;
+                        }
 
-                          if (searchQuery) {
-                            const query = searchQuery.toLowerCase();
-                            const matchesTitle = issue.title
-                              .toLowerCase()
-                              .includes(query);
-                            const matchesNumber = issue.number
+                        if (searchQuery) {
+                          const query = searchQuery.toLowerCase();
+                          const matchesTitle = issue.title
+                            .toLowerCase()
+                            .includes(query);
+                          const matchesNumber = issue.number
+                            .toString()
+                            .includes(query);
+                          if (estimation) {
+                            const matchesCost = estimation.estimated_cost
                               .toString()
                               .includes(query);
-                            if (estimation) {
-                              const matchesCost = estimation.estimated_cost
-                                .toString()
-                                .includes(query);
-                              const matchesComplexity = estimation.complexity
-                                .toLowerCase()
-                                .includes(query);
-                              const matchesCategory = estimation.category_tag
-                                .toLowerCase()
-                                .includes(query);
-                              return (
-                                matchesTitle ||
-                                matchesNumber ||
-                                matchesCost ||
-                                matchesComplexity ||
-                                matchesCategory
-                              );
-                            }
-                            return matchesTitle || matchesNumber;
+                            const matchesComplexity = estimation.complexity
+                              .toLowerCase()
+                              .includes(query);
+                            const matchesCategory = estimation.category_tag
+                              .toLowerCase()
+                              .includes(query);
+                            return (
+                              matchesTitle ||
+                              matchesNumber ||
+                              matchesCost ||
+                              matchesComplexity ||
+                              matchesCategory
+                            );
                           }
-                          return true;
-                        });
+                          return matchesTitle || matchesNumber;
+                        }
+                        return true;
+                      });
 
-                        // Sort issues
-                        const complexityOrder: Record<string, number> = {
-                          "1-3h": 1,
-                          "1-2d": 2,
-                          "3-7d": 3,
-                          "1-3w": 4,
-                        };
-                        return [...filtered].sort((a, b) => {
+                      // Sort issues
+                      const complexityOrder: Record<string, number> = {
+                        "1-3h": 1,
+                        "1-2d": 2,
+                        "3-7d": 3,
+                        "1-3w": 4,
+                      };
+                      const filteredAndSortedIssues = [...filtered].sort(
+                        (a, b) => {
                           const estA = estimationMap.get(a.number);
                           const estB = estimationMap.get(b.number);
 
@@ -1631,21 +1646,7 @@ export default function Home() {
                           }
 
                           return sortOrder === "asc" ? comparison : -comparison;
-                        });
-                      }, [
-                        issues,
-                        estimations,
-                        filterCategory,
-                        searchQuery,
-                        sortBy,
-                        sortOrder,
-                      ]);
-
-                      // Reuse estimation map for rendering
-                      const estimationMap = useMemo(
-                        () =>
-                          new Map(estimations.map((e) => [e.issue_number, e])),
-                        [estimations]
+                        }
                       );
 
                       return filteredAndSortedIssues.map((issue) => {

@@ -82,7 +82,7 @@ export async function POST(request: NextRequest) {
       totalIssues: allIssues.length,
     });
   } catch (error: any) {
-    console.error("GitHub API error:", error);
+    // Error handled below
     return NextResponse.json(
       {
         error: error.message || "Failed to fetch repository data",

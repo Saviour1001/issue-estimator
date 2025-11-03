@@ -49,9 +49,8 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({ estimates: results });
   } catch (error) {
-    console.error("Estimation error:", error);
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Estimation failed" },
+      { error: "Failed to process issue estimations. Please try again." },
       { status: 500 }
     );
   }
