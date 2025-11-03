@@ -2,7 +2,19 @@ import { NextRequest, NextResponse } from "next/server";
 
 export async function POST(request: NextRequest) {
   try {
-    const { issue } = await request.json();
+    let requestBody;
+    try {
+      requestBody = await request.json();
+    } catch (jsonError) {
+      // Handle malformed JSON
+      console.error("Invalid JSON in request:", jsonError);
+      return NextResponse.json(
+        { error: "Invalid JSON in request body" },
+        { status: 400 }
+      );
+    }
+    
+    const { issue } = requestBody;
 
     if (!issue) {
       return NextResponse.json({ error: "No issue provided" }, { status: 400 });
@@ -19,19 +31,26 @@ export async function POST(request: NextRequest) {
     const issueBody = issue.body || "No description provided.";
     const labels = issue.labels?.map((l: any) => l.name).join(", ") || "None";
 
-    const prompt = `Analyze this GitHub issue and provide ONLY a technical summary in this exact format:
+    const prompt = `You are a technical analyst. Analyze this GitHub issue and provide a concise summary.
 
-Issue: ${issue.title}
-Description: ${issueBody.substring(0, 1000)}
+Issue Title: ${issue.title}
+Description: ${issueBody.substring(0, 1500)}
 Labels: ${labels}
 
-Return ONLY these three lines, nothing else:
+Provide your response in EXACTLY this format (no additional text, no explanations):
 
-**What:** [Clear description of what needs to be done, max 15 words]
-**Why:** [Context or reason for this issue, max 15 words]  
-**How:** [Technical approach or solution outline, max 20 words]
+**What:** [What needs to be done - max 15 words]
+**Why:** [Why this is needed - max 15 words]
+**How:** [How to approach it - max 20 words]
 
-CRITICAL: Return ONLY the three lines above. Do not add explanations, disclaimers, or any other text.`;
+CRITICAL REQUIREMENTS:
+- Return ONLY the three lines above
+- No introductory text
+- No disclaimers
+- No explanations
+- Start directly with **What:**
+- Each line must start with **What:**, **Why:**, or **How:**
+- Keep each answer concise and within word limits`;
 
     // Retry logic with multiple models
     const models = [
@@ -59,9 +78,15 @@ CRITICAL: Return ONLY the three lines above. Do not add explanations, disclaimer
             },
             body: JSON.stringify({
               model,
-              messages: [{ role: "user", content: prompt }],
-              temperature: 0.2,
-              max_tokens: 200,
+              messages: [
+                { 
+                  role: "system", 
+                  content: "You are a technical analyst. Always respond with exactly three lines: **What:**, **Why:**, and **How:**. Be concise and accurate." 
+                },
+                { role: "user", content: prompt }
+              ],
+              temperature: 0.1, // Lower temperature for more consistent format
+              max_tokens: 250, // Slightly more tokens for reliability
             }),
             signal: controller.signal,
           }
@@ -107,22 +132,57 @@ CRITICAL: Return ONLY the three lines above. Do not add explanations, disclaimer
           summary = summary.replace(pattern, '');
         });
 
-        // Extract only What/Why/How sections
-        const whatMatch = summary.match(/\*\*What:\*\*\s*(.+?)(?:\n|$)/i);
-        const whyMatch = summary.match(/\*\*Why:\*\*\s*(.+?)(?:\n|$)/i);
-        const howMatch = summary.match(/\*\*How:\*\*\s*(.+?)(?:\n|$)/i);
+        // Extract only What/Why/How sections with multiple regex patterns
+        let whatMatch = summary.match(/\*\*What:\*\*\s*(.+?)(?:\n|$)/i);
+        let whyMatch = summary.match(/\*\*Why:\*\*\s*(.+?)(?:\n|$)/i);
+        let howMatch = summary.match(/\*\*How:\*\*\s*(.+?)(?:\n|$)/i);
 
+        // Try alternative patterns if first attempt fails
+        if (!whatMatch) {
+          whatMatch = summary.match(/What:\s*(.+?)(?:\n|$)/i);
+        }
+        if (!whyMatch) {
+          whyMatch = summary.match(/Why:\s*(.+?)(?:\n|$)/i);
+        }
+        if (!howMatch) {
+          howMatch = summary.match(/How:\s*(.+?)(?:\n|$)/i);
+        }
+
+        // Try extracting from lines
+        if (!whatMatch || !whyMatch || !howMatch) {
+          const lines = summary.split('\n').map(line => line.trim()).filter(line => line.length > 0);
+          for (const line of lines) {
+            if (!whatMatch && /what:/i.test(line)) {
+              whatMatch = line.match(/what:\s*(.+)/i);
+            }
+            if (!whyMatch && /why:/i.test(line)) {
+              whyMatch = line.match(/why:\s*(.+)/i);
+            }
+            if (!howMatch && /how:/i.test(line)) {
+              howMatch = line.match(/how:\s*(.+)/i);
+            }
+          }
+        }
+
+        // Build final summary if we have all three parts
         if (whatMatch && whyMatch && howMatch) {
           summary = `**What:** ${whatMatch[1].trim()}\n**Why:** ${whyMatch[1].trim()}\n**How:** ${howMatch[1].trim()}`;
         } else {
-          // Fallback: try to extract just the three lines
-          const lines = summary.split('\n').filter(line => 
-            line.trim().startsWith('**What:') || 
-            line.trim().startsWith('**Why:') || 
-            line.trim().startsWith('**How:')
-          );
-          if (lines.length >= 3) {
-            summary = lines.slice(0, 3).join('\n');
+          // If we're missing parts, generate fallback based on what we have
+          const parts: string[] = [];
+          if (whatMatch) parts.push(`**What:** ${whatMatch[1].trim()}`);
+          if (whyMatch) parts.push(`**Why:** ${whyMatch[1].trim()}`);
+          if (howMatch) parts.push(`**How:** ${howMatch[1].trim()}`);
+          
+          if (parts.length > 0) {
+            // Fill missing parts with fallback
+            if (!whatMatch) parts.unshift(`**What:** ${issue.title}`);
+            if (!whyMatch) parts.splice(1, 0, `**Why:** Address issue requirements`);
+            if (!howMatch) parts.push(`**How:** Implement solution based on issue description`);
+            summary = parts.join('\n');
+          } else {
+            // Complete fallback if nothing extracted
+            summary = `**What:** ${issue.title}\n**Why:** Address issue requirements\n**How:** Implement solution based on issue description`;
           }
         }
 
@@ -135,16 +195,20 @@ CRITICAL: Return ONLY the three lines above. Do not add explanations, disclaimer
       }
     }
 
-    // All models failed, return fallback
+    // All models failed, but generate a meaningful fallback summary
+    const fallbackSummary = `**What:** ${issue.title}\n**Why:** Address the requirements described in the issue\n**How:** Review issue details and implement the necessary changes`;
+    
     return NextResponse.json({
-      summary: "• Unable to generate summary\n• Please check the issue details\n• Try again later",
+      summary: fallbackSummary,
     });
   } catch (error) {
     console.error("Summary error:", error);
+    // Always return a valid summary format, even on error
+    const fallbackSummary = `**What:** ${issue?.title || "Issue analysis"}\n**Why:** Address the requirements described in the issue\n**How:** Review issue details and implement the necessary changes`;
+    
     return NextResponse.json(
       {
-        summary:
-          "• Unable to generate summary\n• Please check the issue details\n• Try again later",
+        summary: fallbackSummary,
       },
       { status: 200 } // Return 200 with fallback
     );

@@ -24,7 +24,7 @@ interface EstimationResult {
 export async function POST(request: NextRequest) {
   const startTime = Date.now();
   try {
-    const { issues, readme, startIndex = 0, batchSize = 20 } = await request.json();
+    const { issues, readme, startIndex = 0, batchSize = 20, repoStructure } = await request.json();
 
     if (!Array.isArray(issues) || issues.length === 0) {
       return NextResponse.json(
@@ -122,14 +122,16 @@ async function estimateIssue(
       const contextSnippet = readme ? readme.substring(0, 500) : "";
       const issueBody = issue.body || "No description.";
       const labels = issue.labels.map((l) => l.name).join(", ");
+      const structureSnippet = repoStructure ? repoStructure.substring(0, 2000) : "";
 
-      // Professional technical analysis prompt
+      // Professional technical analysis prompt with repo structure
       const prompt = `Analyze this GitHub issue and provide a technical assessment.
 
 Issue #${issue.number}: ${issue.title}
 Description: ${issueBody.substring(0, 1000)}
 Labels: ${labels || "None"}
 ${contextSnippet ? `Repository Context:\n${contextSnippet}` : ""}
+${structureSnippet ? `\nRepository Structure:\n${structureSnippet}\n` : ""}
 
 Complexity Assessment (choose one based on estimated time):
 - "1-3h": 1-3 hours, straightforward implementation ($50-200)
@@ -155,6 +157,8 @@ Analyze the issue body for:
 2. Code sections referenced (e.g., "line 42", "function X", "class Y")
 3. Dependencies or modules involved
 4. Technical requirements and constraints
+
+Use the repository structure provided above to identify which files are likely affected. Match file paths from the structure to files mentioned or implied in the issue.
 
 Respond with JSON only:
 {
