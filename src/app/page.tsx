@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback, useMemo } from "react";
+import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -172,6 +172,13 @@ export default function Home() {
   const [costMultiplier, setCostMultiplier] = useState<number>(1);
   const [recentRepos, setRecentRepos] = useState<string[]>([]);
 
+  // New state for advanced features
+  const [selectedIssues, setSelectedIssues] = useState<Set<number>>(new Set());
+  const [costRange, setCostRange] = useState<[number, number]>([0, 10000]);
+  const [complexityFilter, setComplexityFilter] = useState<string[]>([]);
+  const [showKeyboardShortcuts, setShowKeyboardShortcuts] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
   // Load from localStorage on mount
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -290,10 +297,22 @@ export default function Home() {
     window.open(gitingestUrl, "_blank", "noopener,noreferrer");
   }, []);
 
-  // Fetch directory tree from Gitingest
+  // Fetch directory tree from Gitingest with caching
   const fetchDirectoryTree = useCallback(
     async (owner: string, repo: string) => {
       if (directoryTree) return; // Already fetched
+
+      // Try to load from cache first
+      const cacheKey = `directoryTree_${owner}/${repo}`;
+      try {
+        const cached = localStorage.getItem(cacheKey);
+        if (cached) {
+          setDirectoryTree(cached);
+          return;
+        }
+      } catch {
+        // Silent fail
+      }
 
       setIsLoadingTree(true);
       try {
@@ -305,7 +324,15 @@ export default function Home() {
 
         if (response.ok) {
           const data = await response.json();
-          if (data.tree) setDirectoryTree(data.tree);
+          if (data.tree) {
+            setDirectoryTree(data.tree);
+            // Cache the directory tree
+            try {
+              localStorage.setItem(cacheKey, data.tree);
+            } catch {
+              // Silent fail - caching is optional
+            }
+          }
         }
       } catch {
         // Silent fail - directory tree is optional
@@ -668,6 +695,167 @@ export default function Home() {
     URL.revokeObjectURL(url);
   }, [estimations, owner, repo]);
 
+  // NEW: Export as JSON
+  const downloadJSON = useCallback(() => {
+    if (estimations.length === 0) return;
+
+    const jsonContent = JSON.stringify(estimations, null, 2);
+    const blob = new Blob([jsonContent], { type: "application/json;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${owner}-${repo}-estimations.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }, [estimations, owner, repo]);
+
+  // NEW: Export as Markdown
+  const downloadMarkdown = useCallback(() => {
+    if (estimations.length === 0) return;
+
+    const totalCost = estimations.reduce((sum, e) => sum + e.estimated_cost, 0);
+    const avgCost = Math.round(totalCost / estimations.length);
+
+    let markdown = `# Issue Estimations: ${owner}/${repo}\n\n`;
+    markdown += `**Total Issues:** ${estimations.length}\n`;
+    markdown += `**Total Estimated Cost:** $${totalCost.toLocaleString()}\n`;
+    markdown += `**Average Cost:** $${avgCost}\n\n`;
+    markdown += `---\n\n`;
+
+    estimations.forEach((est) => {
+      markdown += `## Issue #${est.issue_number}: ${est.title}\n\n`;
+      markdown += `- **Complexity:** ${est.complexity}\n`;
+      markdown += `- **Estimated Cost:** $${est.estimated_cost}\n`;
+      markdown += `- **Category:** ${est.category_tag}\n`;
+      if (est.affected_files && est.affected_files.length > 0) {
+        markdown += `- **Affected Files:** ${est.affected_files.join(", ")}\n`;
+      }
+      if (est.key_context) {
+        markdown += `- **Technical Context:** ${est.key_context}\n`;
+      }
+      markdown += `- **Labels:** ${est.labels}\n`;
+      markdown += `- **URL:** ${est.url}\n\n`;
+      markdown += `---\n\n`;
+    });
+
+    const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${owner}-${repo}-estimations.md`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }, [estimations, owner, repo]);
+
+  // NEW: Bulk export selected issues
+  const downloadSelectedCSV = useCallback(() => {
+    if (selectedIssues.size === 0) return;
+
+    const selectedEstimations = estimations.filter((est) =>
+      selectedIssues.has(est.issue_number)
+    );
+
+    const headers = [
+      "issue_number",
+      "title",
+      "complexity",
+      "estimated_cost",
+      "category_tag",
+      "affected_files",
+      "key_context",
+      "labels",
+      "url",
+    ];
+    const rows = selectedEstimations.map((est) => [
+      est.issue_number,
+      `"${est.title.replace(/"/g, '""')}"`,
+      est.complexity,
+      est.estimated_cost,
+      `"${est.category_tag}"`,
+      `"${(est.affected_files || []).join(", ")}"`,
+      `"${(est.key_context || "").replace(/"/g, '""')}"`,
+      `"${est.labels}"`,
+      est.url,
+    ]);
+
+    const csvContent = [
+      headers.join(","),
+      ...rows.map((row) => row.join(",")),
+    ].join("\n");
+
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${owner}-${repo}-selected-issues.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }, [selectedIssues, estimations, owner, repo]);
+
+  // NEW: Keyboard shortcuts
+  useEffect(() => {
+    const handleKeyPress = (e: KeyboardEvent) => {
+      // Don't trigger shortcuts if user is typing in an input
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement
+      ) {
+        return;
+      }
+
+      // Ctrl/Cmd + F: Focus search
+      if ((e.ctrlKey || e.metaKey) && e.key === "f") {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      }
+
+      // Ctrl/Cmd + E: Export CSV
+      if ((e.ctrlKey || e.metaKey) && e.key === "e") {
+        e.preventDefault();
+        if (estimations.length > 0) downloadCSV();
+      }
+
+      // Ctrl/Cmd + J: Export JSON
+      if ((e.ctrlKey || e.metaKey) && e.key === "j") {
+        e.preventDefault();
+        if (estimations.length > 0) downloadJSON();
+      }
+
+      // Ctrl/Cmd + M: Export Markdown
+      if ((e.ctrlKey || e.metaKey) && e.key === "m") {
+        e.preventDefault();
+        if (estimations.length > 0) downloadMarkdown();
+      }
+
+      // Ctrl/Cmd + A: Select all issues
+      if ((e.ctrlKey || e.metaKey) && e.key === "a" && estimations.length > 0) {
+        e.preventDefault();
+        setSelectedIssues(new Set(estimations.map((e) => e.issue_number)));
+      }
+
+      // Escape: Clear selection
+      if (e.key === "Escape") {
+        setSelectedIssues(new Set());
+        setShowKeyboardShortcuts(false);
+      }
+
+      // ?: Show keyboard shortcuts
+      if (e.key === "?" && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        setShowKeyboardShortcuts(!showKeyboardShortcuts);
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyPress);
+    return () => window.removeEventListener("keydown", handleKeyPress);
+  }, [estimations, downloadCSV, downloadJSON, downloadMarkdown, showKeyboardShortcuts]);
+
   // Prefetch data when URL is valid - start digest immediately
   useEffect(() => {
     const isValidUrl = (url: string) => {
@@ -845,25 +1033,25 @@ export default function Home() {
     loadCachedEstimations,
   ]);
 
-  // Pre-generate summaries for all issues once estimations are complete - throttled
+  // Pre-generate summaries for all issues once estimations are complete - OPTIMIZED
   useEffect(() => {
     if (!isSubmitted || issues.length === 0 || estimations.length === 0) return;
 
     const summaryKeys = Object.keys(issueSummaries);
     if (summaryKeys.length >= issues.length) return;
 
-    // Batch summaries to avoid overwhelming the API
+    // PERFORMANCE IMPROVEMENT: Increased batch size from 5 to 15 and reduced delay from 1000ms to 300ms
     const missingIssues = issues.filter(
       (issue) => !issueSummaries[issue.number]
     );
-    const batchSize = 5;
+    const batchSize = 15; // Increased from 5
 
     const processBatch = (startIdx: number) => {
       const batch = missingIssues.slice(startIdx, startIdx + batchSize);
       batch.forEach((issue) => fetchIssueSummary(issue));
 
       if (startIdx + batchSize < missingIssues.length) {
-        setTimeout(() => processBatch(startIdx + batchSize), 1000);
+        setTimeout(() => processBatch(startIdx + batchSize), 300); // Reduced from 1000ms
       }
     };
 
@@ -1526,15 +1714,160 @@ export default function Home() {
                         {sortOrder === "asc" ? "↑" : "↓"}
                       </button>
                       <input
+                        ref={searchInputRef}
                         type="text"
-                        placeholder="Search..."
+                        placeholder="Search... (Ctrl+F)"
                         value={searchQuery}
                         onChange={(e) => setSearchQuery(e.target.value)}
                         className="text-xs px-2 py-1 bg-[#2A2A2E] border border-[#3A3A3E] rounded text-gray-300 placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-white w-32"
                       />
+                      <button
+                        onClick={() => setShowKeyboardShortcuts(true)}
+                        className="text-xs px-2 py-1 bg-[#2A2A2E] border border-[#3A3A3E] rounded text-gray-300 hover:bg-[#3A3A3E]"
+                        title="Keyboard shortcuts"
+                      >
+                        ?
+                      </button>
                     </div>
                   )}
                 </div>
+
+                {/* NEW: Advanced Filters & Bulk Actions */}
+                {estimations.length > 0 && (
+                  <div className="mb-4 p-3 bg-[#1A1A1E] rounded-lg border border-[#2A2A2E] space-y-3">
+                    {/* Complexity Filter */}
+                    <div>
+                      <label className="text-xs text-gray-400 mb-1 block">
+                        Filter by Complexity:
+                      </label>
+                      <div className="flex flex-wrap gap-1.5">
+                        {["1-3h", "1-2d", "3-7d", "1-3w"].map((complexity) => (
+                          <button
+                            key={complexity}
+                            onClick={() => {
+                              setComplexityFilter((prev) =>
+                                prev.includes(complexity)
+                                  ? prev.filter((c) => c !== complexity)
+                                  : [...prev, complexity]
+                              );
+                            }}
+                            className={`text-xs px-2 py-1 rounded transition-all ${
+                              complexityFilter.includes(complexity)
+                                ? "bg-blue-600 text-white ring-2 ring-blue-400"
+                                : "bg-[#2A2A2E] text-gray-300 hover:bg-[#3A3A3E]"
+                            }`}
+                          >
+                            {complexity}
+                          </button>
+                        ))}
+                        {complexityFilter.length > 0 && (
+                          <button
+                            onClick={() => setComplexityFilter([])}
+                            className="text-xs px-2 py-1 rounded bg-red-600 text-white hover:bg-red-700"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Cost Range Filter */}
+                    <div>
+                      <label className="text-xs text-gray-400 mb-1 block">
+                        Cost Range: ${costRange[0]} - ${costRange[1]}
+                      </label>
+                      <div className="flex gap-2 items-center">
+                        <input
+                          type="range"
+                          min="0"
+                          max="10000"
+                          step="100"
+                          value={costRange[0]}
+                          onChange={(e) =>
+                            setCostRange([parseInt(e.target.value), costRange[1]])
+                          }
+                          className="flex-1"
+                        />
+                        <input
+                          type="range"
+                          min="0"
+                          max="10000"
+                          step="100"
+                          value={costRange[1]}
+                          onChange={(e) =>
+                            setCostRange([costRange[0], parseInt(e.target.value)])
+                          }
+                          className="flex-1"
+                        />
+                        <button
+                          onClick={() => setCostRange([0, 10000])}
+                          className="text-xs px-2 py-1 bg-[#2A2A2E] text-gray-300 rounded hover:bg-[#3A3A3E]"
+                        >
+                          Reset
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Bulk Actions */}
+                    <div className="flex items-center gap-2 pt-2 border-t border-[#2A2A2E]">
+                      <span className="text-xs text-gray-400">
+                        {selectedIssues.size} selected
+                      </span>
+                      <button
+                        onClick={() =>
+                          setSelectedIssues(
+                            new Set(estimations.map((e) => e.issue_number))
+                          )
+                        }
+                        className="text-xs px-2 py-1 bg-[#2A2A2E] text-gray-300 rounded hover:bg-[#3A3A3E]"
+                      >
+                        Select All
+                      </button>
+                      <button
+                        onClick={() => setSelectedIssues(new Set())}
+                        className="text-xs px-2 py-1 bg-[#2A2A2E] text-gray-300 rounded hover:bg-[#3A3A3E]"
+                        disabled={selectedIssues.size === 0}
+                      >
+                        Clear
+                      </button>
+                      {selectedIssues.size > 0 && (
+                        <button
+                          onClick={downloadSelectedCSV}
+                          className="text-xs px-2 py-1 bg-green-600 text-white rounded hover:bg-green-700"
+                        >
+                          Export Selected ({selectedIssues.size})
+                        </button>
+                      )}
+                      <div className="flex-1"></div>
+                      {/* Export Dropdown */}
+                      <div className="relative group">
+                        <button className="text-xs px-3 py-1 bg-gradient-to-r from-green-600 to-emerald-600 text-white rounded hover:from-green-700 hover:to-emerald-700 flex items-center gap-1">
+                          Export ▾
+                        </button>
+                        <div className="absolute right-0 top-full mt-1 w-40 bg-[#1A1A1E] border border-[#3A3A3E] rounded shadow-lg opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all z-50">
+                          <button
+                            onClick={downloadCSV}
+                            className="w-full text-left text-xs px-3 py-2 text-gray-300 hover:bg-[#2A2A2E] flex items-center gap-2"
+                          >
+                            📄 CSV (Ctrl+E)
+                          </button>
+                          <button
+                            onClick={downloadJSON}
+                            className="w-full text-left text-xs px-3 py-2 text-gray-300 hover:bg-[#2A2A2E] flex items-center gap-2"
+                          >
+                            📋 JSON (Ctrl+J)
+                          </button>
+                          <button
+                            onClick={downloadMarkdown}
+                            className="w-full text-left text-xs px-3 py-2 text-gray-300 hover:bg-[#2A2A2E] flex items-center gap-2"
+                          >
+                            📝 Markdown (Ctrl+M)
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
                 <motion.div
                   initial={{ opacity: 0, x: 50 }}
                   animate={{ opacity: 1, x: 0 }}
@@ -1562,61 +1895,82 @@ export default function Home() {
                     </div>
                   ) : issues.length > 0 ? (
                     (() => {
-                      // Create estimation lookup map for O(1) access
-                      const estimationMap = new Map(
-                        estimations.map((e) => [e.issue_number, e])
-                      );
+                      // PERFORMANCE OPTIMIZATION: Memoize filtered and sorted issues
+                      // This prevents O(n log n) sorting on every render
+                      const filteredAndSortedIssues = useMemo(() => {
+                        // Create estimation lookup map for O(1) access
+                        const estimationMap = new Map(
+                          estimations.map((e) => [e.issue_number, e])
+                        );
 
-                      // Filter issues
-                      const filtered = issues.filter((issue) => {
-                        const estimation = estimationMap.get(issue.number);
+                        // Filter issues
+                        const filtered = issues.filter((issue) => {
+                          const estimation = estimationMap.get(issue.number);
 
-                        if (filterCategory && estimation) {
-                          const category =
-                            estimation.category_tag.split(" - ")[0];
-                          if (category !== filterCategory) return false;
-                        }
+                          // Filter by category
+                          if (filterCategory && estimation) {
+                            const category =
+                              estimation.category_tag.split(" - ")[0];
+                            if (category !== filterCategory) return false;
+                          }
 
-                        if (searchQuery) {
-                          const query = searchQuery.toLowerCase();
-                          const matchesTitle = issue.title
-                            .toLowerCase()
-                            .includes(query);
-                          const matchesNumber = issue.number
-                            .toString()
-                            .includes(query);
+                          // Filter by complexity (new feature)
+                          if (complexityFilter.length > 0 && estimation) {
+                            if (!complexityFilter.includes(estimation.complexity))
+                              return false;
+                          }
+
+                          // Filter by cost range (new feature)
                           if (estimation) {
-                            const matchesCost = estimation.estimated_cost
+                            if (
+                              estimation.estimated_cost < costRange[0] ||
+                              estimation.estimated_cost > costRange[1]
+                            ) {
+                              return false;
+                            }
+                          }
+
+                          // Search filter
+                          if (searchQuery) {
+                            const query = searchQuery.toLowerCase();
+                            const matchesTitle = issue.title
+                              .toLowerCase()
+                              .includes(query);
+                            const matchesNumber = issue.number
                               .toString()
                               .includes(query);
-                            const matchesComplexity = estimation.complexity
-                              .toLowerCase()
-                              .includes(query);
-                            const matchesCategory = estimation.category_tag
-                              .toLowerCase()
-                              .includes(query);
-                            return (
-                              matchesTitle ||
-                              matchesNumber ||
-                              matchesCost ||
-                              matchesComplexity ||
-                              matchesCategory
-                            );
+                            if (estimation) {
+                              const matchesCost = estimation.estimated_cost
+                                .toString()
+                                .includes(query);
+                              const matchesComplexity = estimation.complexity
+                                .toLowerCase()
+                                .includes(query);
+                              const matchesCategory = estimation.category_tag
+                                .toLowerCase()
+                                .includes(query);
+                              return (
+                                matchesTitle ||
+                                matchesNumber ||
+                                matchesCost ||
+                                matchesComplexity ||
+                                matchesCategory
+                              );
+                            }
+                            return matchesTitle || matchesNumber;
                           }
-                          return matchesTitle || matchesNumber;
-                        }
-                        return true;
-                      });
+                          return true;
+                        });
 
-                      // Sort issues
-                      const complexityOrder: Record<string, number> = {
-                        "1-3h": 1,
-                        "1-2d": 2,
-                        "3-7d": 3,
-                        "1-3w": 4,
-                      };
-                      const filteredAndSortedIssues = [...filtered].sort(
-                        (a, b) => {
+                        // Sort issues
+                        const complexityOrder: Record<string, number> = {
+                          "1-3h": 1,
+                          "1-2d": 2,
+                          "3-7d": 3,
+                          "1-3w": 4,
+                        };
+
+                        return [...filtered].sort((a, b) => {
                           const estA = estimationMap.get(a.number);
                           const estB = estimationMap.get(b.number);
 
@@ -1646,23 +2000,50 @@ export default function Home() {
                           }
 
                           return sortOrder === "asc" ? comparison : -comparison;
-                        }
+                        });
+                      }, [issues, estimations, filterCategory, complexityFilter, costRange, searchQuery, sortBy, sortOrder]);
+
+                      // Create estimation map for rendering
+                      const estimationMap = new Map(
+                        estimations.map((e) => [e.issue_number, e])
                       );
 
                       return filteredAndSortedIssues.map((issue) => {
                         const estimation = estimationMap.get(issue.number);
+                        const isSelected = selectedIssues.has(issue.number);
                         return (
                           <div key={issue.id} className="w-full">
                             <details className="bg-[#1A1A1E] rounded-lg border border-[#2A2A2E] p-3 sm:p-4 cursor-pointer group">
                               <summary className="font-semibold text-sm sm:text-lg text-white list-none">
                                 <div className="flex flex-col gap-2">
                                   <div className="flex items-center justify-between">
-                                    <span className="hover:text-gray-300 flex-1">
-                                      {issue.title}{" "}
-                                      <span className="text-gray-500">
-                                        (#{issue.number})
+                                    {/* NEW: Bulk selection checkbox */}
+                                    <div className="flex items-center gap-2 flex-1">
+                                      <input
+                                        type="checkbox"
+                                        checked={isSelected}
+                                        onChange={(e) => {
+                                          e.stopPropagation();
+                                          setSelectedIssues((prev) => {
+                                            const next = new Set(prev);
+                                            if (next.has(issue.number)) {
+                                              next.delete(issue.number);
+                                            } else {
+                                              next.add(issue.number);
+                                            }
+                                            return next;
+                                          });
+                                        }}
+                                        onClick={(e) => e.stopPropagation()}
+                                        className="w-4 h-4 accent-blue-600 cursor-pointer"
+                                      />
+                                      <span className="hover:text-gray-300 flex-1">
+                                        {issue.title}{" "}
+                                        <span className="text-gray-500">
+                                          (#{issue.number})
+                                        </span>
                                       </span>
-                                    </span>
+                                    </div>
                                     <svg
                                       className="w-5 h-5 text-gray-400 transition-transform group-open:rotate-180 flex-shrink-0 ml-2"
                                       fill="none"
@@ -1863,6 +2244,86 @@ export default function Home() {
               </div>
             </div>
           </div>
+        )}
+      </AnimatePresence>
+
+      {/* NEW: Keyboard Shortcuts Modal */}
+      <AnimatePresence>
+        {showKeyboardShortcuts && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-50 p-4"
+            onClick={() => setShowKeyboardShortcuts(false)}
+          >
+            <motion.div
+              initial={{ scale: 0.9 }}
+              animate={{ scale: 1 }}
+              exit={{ scale: 0.9 }}
+              onClick={(e) => e.stopPropagation()}
+              className="bg-[#1A1A1E] border border-[#2A2A2E] rounded-lg p-6 max-w-md w-full"
+            >
+              <div className="flex items-center justify-between mb-4">
+                <h3 className="text-xl font-bold text-white">
+                  Keyboard Shortcuts
+                </h3>
+                <button
+                  onClick={() => setShowKeyboardShortcuts(false)}
+                  className="text-gray-400 hover:text-white"
+                >
+                  ✕
+                </button>
+              </div>
+              <div className="space-y-3">
+                <div className="flex items-center justify-between text-sm">
+                  <span className="text-gray-300">Focus search</span>
+                  <kbd className="px-2 py-1 bg-[#2A2A2E] rounded border border-[#3A3A3E] text-gray-400">
+                    Ctrl+F
+                  </kbd>
+                </div>
+                <div className="flex items-center justify-between text-sm">
+                  <span className="text-gray-300">Export CSV</span>
+                  <kbd className="px-2 py-1 bg-[#2A2A2E] rounded border border-[#3A3A3E] text-gray-400">
+                    Ctrl+E
+                  </kbd>
+                </div>
+                <div className="flex items-center justify-between text-sm">
+                  <span className="text-gray-300">Export JSON</span>
+                  <kbd className="px-2 py-1 bg-[#2A2A2E] rounded border border-[#3A3A3E] text-gray-400">
+                    Ctrl+J
+                  </kbd>
+                </div>
+                <div className="flex items-center justify-between text-sm">
+                  <span className="text-gray-300">Export Markdown</span>
+                  <kbd className="px-2 py-1 bg-[#2A2A2E] rounded border border-[#3A3A3E] text-gray-400">
+                    Ctrl+M
+                  </kbd>
+                </div>
+                <div className="flex items-center justify-between text-sm">
+                  <span className="text-gray-300">Select all issues</span>
+                  <kbd className="px-2 py-1 bg-[#2A2A2E] rounded border border-[#3A3A3E] text-gray-400">
+                    Ctrl+A
+                  </kbd>
+                </div>
+                <div className="flex items-center justify-between text-sm">
+                  <span className="text-gray-300">Clear selection</span>
+                  <kbd className="px-2 py-1 bg-[#2A2A2E] rounded border border-[#3A3A3E] text-gray-400">
+                    Esc
+                  </kbd>
+                </div>
+                <div className="flex items-center justify-between text-sm">
+                  <span className="text-gray-300">Toggle shortcuts</span>
+                  <kbd className="px-2 py-1 bg-[#2A2A2E] rounded border border-[#3A3A3E] text-gray-400">
+                    ?
+                  </kbd>
+                </div>
+              </div>
+              <div className="mt-6 text-xs text-gray-500 text-center">
+                Press Esc or click outside to close
+              </div>
+            </motion.div>
+          </motion.div>
         )}
       </AnimatePresence>
     </div>
